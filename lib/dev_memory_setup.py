@@ -18,9 +18,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dev_memory_common import (
+    asset_paths,
+    detect_workspace_mode,
     ensure_branch_paths_exist,
+    get_no_git_paths,
     get_setup_completed,
+    initialize_assets,
+    initialize_workspace_assets,
     mark_setup_completed,
+    resolve_memory_target,
+    resolve_workspace_target,
+    run_git,
     split_sections,
     upsert_markdown_section,
 )
@@ -62,6 +70,97 @@ def _report_skeleton(paths, setup_completed):
 
 
 def command_init(args):
+    explicit_mode = getattr(args, "mode", None) or "auto"
+    if explicit_mode == "no-git":
+        target_dir = Path(args.repo).expanduser().resolve()
+        probe = run_git(["rev-parse", "--show-toplevel"], cwd=target_dir, check=False)
+        if probe.returncode == 0 and probe.stdout.strip():
+            raise RuntimeError(f"'{target_dir}' is inside a Git repository; cannot initialize with --mode no-git")
+        repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir = get_no_git_paths(
+            str(target_dir), args.context_dir
+        )
+        paths = initialize_assets(repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir)
+        report = _report_skeleton(paths, get_setup_completed(paths["manifest"]))
+        unsorted_entries = _extract_unsorted_entries(paths["unsorted"])
+        report.update(
+            {
+                "repo_root": str(repo_root),
+                "repo_key": repo_key,
+                "branch": branch_name,
+                "storage_root": str(storage_root),
+                "repo_dir": str(repo_dir),
+                "branch_dir": str(branch_dir),
+                "unsorted_entries": unsorted_entries,
+                "unsorted_count": len(unsorted_entries),
+                "mode": "no-git",
+            }
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    if explicit_mode == "workspace":
+        target_dir = Path(args.repo).expanduser().resolve()
+        probe = run_git(["rev-parse", "--show-toplevel"], cwd=target_dir, check=False)
+        if probe.returncode == 0 and probe.stdout.strip():
+            raise RuntimeError(f"'{target_dir}' is inside a Git repository; cannot initialize with --mode workspace")
+        ws = initialize_workspace_assets(target_dir, context_dir=args.context_dir, write_config=True)
+        paths = ws["paths"]
+        report = _report_skeleton(paths, get_setup_completed(paths["manifest"]))
+        unsorted_entries = _extract_unsorted_entries(paths["unsorted"])
+        report.update(
+            {
+                "mode": "workspace",
+                "workspace": str(ws["workspace_root"]),
+                "workspace_name": ws["workspace_name"],
+                "workspace_key": ws["workspace_key"],
+                "workspace_dir": str(ws["workspace_dir"]),
+                "config_path": ws.get("config_path"),
+                "links_path": (ws.get("links_result") or {}).get("links_path"),
+                "repos": [r["name"] for r in ws["repos"]],
+                "repo_root": str(ws["workspace_root"]),
+                "repo_key": ws["workspace_key"],
+                "branch": f"workspace:{ws['workspace_name']}",
+                "storage_root": str(ws["workspace_storage_root"]),
+                "repo_dir": str(ws["workspace_dir"]),
+                "branch_dir": str(ws["workspace_dir"]),
+                "unsorted_entries": unsorted_entries,
+                "unsorted_count": len(unsorted_entries),
+            }
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.branch is None:
+        ws_existing = resolve_workspace_target(args.repo, context_dir=args.context_dir)
+        if ws_existing is not None or detect_workspace_mode(args.repo):
+            ws_root = ws_existing["workspace_root"] if ws_existing is not None else Path(args.repo).expanduser().resolve()
+            ws = initialize_workspace_assets(ws_root, context_dir=args.context_dir, write_config=True)
+            paths = ws["paths"]
+            report = _report_skeleton(paths, get_setup_completed(paths["manifest"]))
+            unsorted_entries = _extract_unsorted_entries(paths["unsorted"])
+            report.update(
+                {
+                    "mode": "workspace",
+                    "workspace": str(ws["workspace_root"]),
+                    "workspace_name": ws["workspace_name"],
+                    "workspace_key": ws["workspace_key"],
+                    "workspace_dir": str(ws["workspace_dir"]),
+                    "config_path": ws.get("config_path"),
+                    "links_path": (ws.get("links_result") or {}).get("links_path"),
+                    "repos": [r["name"] for r in ws["repos"]],
+                    "repo_root": str(ws["workspace_root"]),
+                    "repo_key": ws["workspace_key"],
+                    "branch": f"workspace:{ws['workspace_name']}",
+                    "storage_root": str(ws["workspace_storage_root"]),
+                    "repo_dir": str(ws["workspace_dir"]),
+                    "branch_dir": str(ws["workspace_dir"]),
+                    "unsorted_entries": unsorted_entries,
+                    "unsorted_count": len(unsorted_entries),
+                }
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+
     repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
         args.repo, args.context_dir, args.branch
     )
@@ -137,6 +236,9 @@ def _apply_classifications(paths, classifications):
         # was already in decisions/progress/etc. before setup merge ran.
         from dev_memory_common import append_to_section
         body = "\n".join(f"- {e}" for e in entries)
+        if file_key not in paths:
+            file_key = "pending_promotion"
+            section = "候选条目"
         path = paths[file_key]
         append_to_section(
             path,
@@ -155,9 +257,12 @@ def _clear_unsorted(unsorted_path):
 
 
 def command_merge_unsorted(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
-    )
+    target = resolve_memory_target(args.repo, args.context_dir, args.branch, create=True)
+    repo_root = target["repo_root"]
+    branch_name = target["branch_name"]
+    repo_key = target["repo_key"]
+    branch_dir = target["branch_dir"]
+    paths = target["paths"]
 
     plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
     classifications = plan.get("classifications") or []
@@ -194,9 +299,10 @@ def command_mark_completed(args):
     """Just flip setup_completed to true without touching unsorted. Use when
     there's nothing to merge but the user wants to formally mark setup done
     so classifier defaults shift from unsorted to progress."""
-    repo_root, branch_name, _, _, _, _, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
-    )
+    target = resolve_memory_target(args.repo, args.context_dir, args.branch, create=True)
+    branch_name = target["branch_name"]
+    branch_dir = target["branch_dir"]
+    paths = target["paths"]
     mark_setup_completed(paths["manifest"])
     print(
         json.dumps(
@@ -227,6 +333,12 @@ def main():
 
     p_init = sub.add_parser("init", help="Ensure skeleton exists, return paths + unsorted entries for review")
     _add_common_args(p_init)
+    p_init.add_argument(
+        "--mode",
+        choices=("auto", "workspace", "no-git"),
+        default="auto",
+        help="Explicitly override initialization mode (auto, workspace, or no-git)",
+    )
 
     p_merge = sub.add_parser("merge-unsorted", help="Apply a classification plan over unsorted entries")
     _add_common_args(p_merge)

@@ -34,7 +34,7 @@
 - `archive_destination`
 - 主审核面 `primary_sources.pending-promotion.md`
 - 主审核面 `primary_sources.decisions.md`
-- 其他 `cross_check_sources` 中可能遗漏的跨分支经验
+- 其他 `cross_check_sources`（含实时白板 `board.md`）中可能遗漏的跨分支经验
 
 若 pre-flight 暴露未 merge 或未提交状态，停止在确认点，不要继续生成 apply。
 

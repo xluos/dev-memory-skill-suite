@@ -42,6 +42,7 @@
 - section 结构
 - Why/How 等 orphan paragraph
 - STALE / ORPHAN hints
+- 末尾附加的实时白板（`board.md`）只读参考块（若白板有内容，结合其中的临时决策/阻塞一并评估是否需要提炼进长期记忆，并在 apply 完成后按需运行 `<CLI> board prune --repo <REPO> [--branch <BRANCH>]` 清理已解决/已沉淀条目）
 
 ## 第三阶段：生成事项级 proposals
 

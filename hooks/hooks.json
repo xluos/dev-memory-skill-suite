@@ -14,6 +14,20 @@
         "id": "dev-memory:session-start"
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "dev-memory-cli hook prompt-sync",
+            "timeout": 10
+          }
+        ],
+        "description": "Incrementally inject live whiteboard updates when board revision advances",
+        "id": "dev-memory:prompt-sync"
+      }
+    ],
     "PreCompact": [
       {
         "matcher": "*",

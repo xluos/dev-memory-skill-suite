@@ -21,8 +21,9 @@ def run_cli(*args, cwd=None, env=None):
 
 def test_suite_exposes_read_and_manual_maintenance_skills():
     manifest = json.loads((ROOT / "suite-manifest.json").read_text(encoding="utf-8"))
-    assert manifest["skills"] == ["dev-memory-read", "dev-memory-maintain"]
+    assert manifest["skills"] == ["dev-memory-read", "dev-memory-board", "dev-memory-maintain"]
     assert sorted(path.parent.name for path in (ROOT / "skills").glob("*/SKILL.md")) == [
+        "dev-memory-board",
         "dev-memory-maintain",
         "dev-memory-read",
     ]

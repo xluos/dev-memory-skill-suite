@@ -13,6 +13,18 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "dev-memory-cli hook prompt-sync",
+            "timeout": 10,
+            "statusMessage": "Syncing dev-memory live board"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

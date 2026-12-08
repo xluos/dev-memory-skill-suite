@@ -82,12 +82,13 @@ def test_install_hooks_antigravity_preserves_existing(tmp_path):
     report = json.loads(result.stdout)
     assert report["agent"] == "antigravity"
     assert report["target"] == str(hooks_path)
-    assert set(report["events"]) == {"SessionStart", "Stop"}
+    assert set(report["events"]) == {"SessionStart", "UserPromptSubmit", "Stop"}
 
     saved = json.loads(hooks_path.read_text(encoding="utf-8"))
     assert "other-hook" in saved
     assert "dev-memory" in saved
     assert saved["dev-memory"]["SessionStart"][0]["command"] == "dev-memory-cli hook session-start --client antigravity"
+    assert saved["dev-memory"]["UserPromptSubmit"][0]["command"] == "dev-memory-cli hook prompt-sync --client antigravity"
     assert saved["dev-memory"]["Stop"][0]["command"] == "dev-memory-cli hook stop --client antigravity"
 
 

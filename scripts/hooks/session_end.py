@@ -8,13 +8,36 @@ from _common import (
     maybe_record_head,
     read_hook_input,
     record_head_all_repos,
+    resolve_active_workspace,
     resolve_assets,
+    set_repo_root_from_hook_input,
 )
 
 
 def main():
     try:
         hook_input = read_hook_input()
+        set_repo_root_from_hook_input(hook_input)
+        ws = resolve_active_workspace()
+        if ws is not None:
+            if not ws.get("initialized"):
+                log("[dev-memory][SessionEnd] workspace memory not initialized, skip")
+                return 0
+            payload = {
+                "repo_root": str(ws["workspace_root"]),
+                "repo_key": ws["workspace_key"],
+                "branch": f"workspace:{ws['workspace_name']}",
+                "storage_root": str(ws["workspace_storage_root"]),
+                "repo_dir": str(ws["workspace_dir"]),
+                "branch_dir": str(ws["workspace_dir"]),
+                "last_seen_head": None,
+            }
+            try:
+                queued = enqueue_session_summary_job(payload, hook_input, event_name="SessionEnd")
+                log(f"[dev-memory][SessionEnd] queued workspace summary job {queued['job_id']}")
+            except Exception as exc:
+                log(f"[dev-memory][SessionEnd] workspace summary enqueue skipped: {exc}")
+            return 0
         if is_no_git_mode():
             log("[dev-memory][SessionEnd] no-git mode: nothing to finalize (no HEAD)")
             return 0

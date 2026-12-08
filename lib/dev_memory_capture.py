@@ -36,6 +36,7 @@ from dev_memory_common import (
     classify_content,
     collect_git_facts,
     ensure_branch_paths_exist,
+    ensure_repo_shared_layer,
     get_head_commit,
     get_branch_paths,
     get_setup_completed,
@@ -47,6 +48,7 @@ from dev_memory_common import (
     now_iso,
     read_json,
     render_bullets,
+    resolve_memory_target,
     run_git,
     sanitize_branch_name,
     split_sections,
@@ -55,6 +57,95 @@ from dev_memory_common import (
     upsert_progress_section,
     write_json,
 )
+
+
+def _resolve_capture_target(args, *, create=True):
+    target = resolve_memory_target(
+        args.repo,
+        args.context_dir,
+        args.branch,
+        workspace_dir=getattr(args, "workspace_dir", None),
+        create=create,
+    )
+    paths = dict(target["paths"])
+    return (
+        target["repo_root"],
+        target["branch_name"],
+        target["branch_key"],
+        target["storage_root"],
+        target["repo_key"],
+        target["repo_dir"],
+        target["branch_dir"],
+        paths,
+        target["mode"] == "workspace",
+        target,
+    )
+
+
+def _materialize_kind_for_target(paths, kind, target, context_dir=None):
+    spec = KIND_MAP.get(kind)
+    if not spec:
+        return kind
+    file_key = spec["file"]
+    if file_key in paths:
+        return kind
+    if target.get("mode") == "workspace" and file_key.startswith("repo_"):
+        ws = target.get("workspace") or {}
+        current_repo = ws.get("current_repo")
+        if current_repo and current_repo.get("realpath"):
+            _, _, rpaths = ensure_repo_shared_layer(current_repo["realpath"], context_dir=context_dir)
+            paths.update(rpaths)
+            return kind
+        return "pending"
+    return kind
+
+
+def _update_capture_manifests(
+    paths,
+    *,
+    is_workspace,
+    repo_root,
+    repo_key,
+    branch_name,
+    branch_key,
+    storage_root,
+    updated_at,
+    extra_manifest=None,
+    touched=None,
+):
+    manifest = read_json(paths["manifest"])
+    if is_workspace:
+        manifest.update({
+            "updated_at": updated_at,
+        })
+    else:
+        manifest.update({
+            "repo_root": str(repo_root),
+            "repo_key": repo_key,
+            "branch": branch_name,
+            "branch_key": branch_key,
+            "storage_root": str(storage_root),
+            "updated_at": updated_at,
+            "last_seen_head": get_head_commit(repo_root) if repo_root else None,
+        })
+    if extra_manifest:
+        manifest.update(extra_manifest)
+    if touched is not None:
+        manifest["last_capture_targets"] = touched
+    write_json(paths["manifest"], manifest)
+
+    if not is_workspace and "repo_manifest" in paths:
+        repo_manifest = read_json(paths["repo_manifest"])
+        repo_manifest.update({
+            "repo_root": str(repo_root),
+            "repo_key": repo_key,
+            "storage_root": str(storage_root),
+            "updated_at": updated_at,
+            "last_seen_branch": branch_name,
+            "last_seen_head": manifest.get("last_seen_head"),
+        })
+        write_json(paths["repo_manifest"], repo_manifest)
+    return manifest
 
 
 def _log_targets_for(touched):
@@ -510,8 +601,8 @@ def find_entry_candidates(paths, query, *, kind=None, limit=8, min_score=0.2):
         raise RuntimeError("one of --query / --query-file is required")
     candidates = []
     for _kind_name, file_key, section_title in _iter_search_targets(kind):
-        target_path = paths[file_key]
-        if not target_path.exists():
+        target_path = paths.get(file_key)
+        if not target_path or not target_path.exists():
             continue
         content = target_path.read_text(encoding="utf-8")
         _prefix, sections = split_sections(content)
@@ -542,9 +633,9 @@ def list_section_entries(paths, kind, *, limit=80, tail=False):
     spec = KIND_MAP[kind]
     file_key = spec["file"]
     section_title = spec["section"]
-    target_path = paths[file_key]
+    target_path = paths.get(file_key)
     entries = []
-    if target_path.exists():
+    if target_path and target_path.exists():
         content = target_path.read_text(encoding="utf-8")
         _prefix, sections = split_sections(content)
         for section_idx, (title, body) in enumerate(sections):
@@ -1442,10 +1533,11 @@ def _load_free_content(args):
 # ---------------------------------------------------------------------------
 
 def command_show(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, is_workspace, _target = (
+        _resolve_capture_target(args, create=True)
     )
     payload = {
+        "mode": "workspace" if is_workspace else "branch",
         "repo_root": str(repo_root),
         "repo_key": repo_key,
         "branch": branch_name,
@@ -1490,8 +1582,8 @@ def command_classify(args):
     # Like suggest-kind but always resolves through the lazy-init pipeline so
     # the caller also gets the computed paths (useful for the capture skill's
     # inner loop).
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, _is_ws, _target = (
+        _resolve_capture_target(args, create=True)
     )
     content = _load_optional_text(args.content, args.content_file)
     if not content:
@@ -1518,8 +1610,8 @@ def command_classify(args):
 
 
 def command_find_candidates(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, _is_ws, _target = (
+        _resolve_capture_target(args, create=True)
     )
     query = _load_optional_text(args.query, args.query_file)
     if not query:
@@ -1556,8 +1648,8 @@ def command_find_candidates(args):
 
 
 def command_list_entries(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, _is_ws, _target = (
+        _resolve_capture_target(args, create=True)
     )
     if args.limit < 1:
         raise RuntimeError(f"--limit must be >= 1, got {args.limit}")
@@ -1580,10 +1672,10 @@ def command_list_entries(args):
 
 
 def command_record(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, is_workspace, target = (
+        _resolve_capture_target(args, create=True)
     )
-    worktree_writeback = _worktree_writeback_context(repo_root, repo_dir, paths, branch_name)
+    worktree_writeback = None if is_workspace else _worktree_writeback_context(repo_root, repo_dir, paths, branch_name)
     already_setup = get_setup_completed(paths["manifest"])
     force = bool(getattr(args, "force", False))
 
@@ -1622,6 +1714,7 @@ def command_record(args):
             `source_label` is a free-form tag (e.g. "decisions[0]") so the
             caller can correlate the blocked entry back to its payload slot.
             """
+            kind = _materialize_kind_for_target(paths, kind, target, context_dir=args.context_dir)
             hint = _check_dedup_for_kind(
                 paths, kind, body, force=force,
                 title_override=title_override, threshold=dedup_threshold,
@@ -1727,6 +1820,8 @@ def command_record(args):
         else:
             mode_used = "explicit-kind"
 
+        kind = _materialize_kind_for_target(paths, kind, target, context_dir=args.context_dir)
+
         # Dedup pre-check: if blocked, do not write — return hint and exit
         # with code 2 so callers can distinguish "blocked, take action" from
         # "actual error" (exit 1).
@@ -1766,34 +1861,18 @@ def command_record(args):
         extra_manifest = {"last_capture_kind": kind, "last_capture_mode": mode_used, "last_capture_update_mode": update_mode}
 
     # Manifest bookkeeping.
-    manifest = read_json(paths["manifest"])
-    manifest.update(
-        {
-            "repo_root": str(repo_root),
-            "repo_key": repo_key,
-            "branch": branch_name,
-            "branch_key": branch_key,
-            "storage_root": str(storage_root),
-            "updated_at": now_iso(),
-            "last_seen_head": get_head_commit(repo_root) if repo_root else None,
-        }
+    manifest = _update_capture_manifests(
+        paths,
+        is_workspace=is_workspace,
+        repo_root=repo_root,
+        repo_key=repo_key,
+        branch_name=branch_name,
+        branch_key=branch_key,
+        storage_root=storage_root,
+        updated_at=now_iso(),
+        extra_manifest=extra_manifest,
+        touched=touched,
     )
-    manifest.update(extra_manifest)
-    manifest["last_capture_targets"] = touched
-    write_json(paths["manifest"], manifest)
-
-    repo_manifest = read_json(paths["repo_manifest"])
-    repo_manifest.update(
-        {
-            "repo_root": str(repo_root),
-            "repo_key": repo_key,
-            "storage_root": str(storage_root),
-            "updated_at": manifest["updated_at"],
-            "last_seen_branch": branch_name,
-            "last_seen_head": manifest["last_seen_head"],
-        }
-    )
-    write_json(paths["repo_manifest"], repo_manifest)
 
     # Event log: one row per record call. Skip when nothing was actually
     # written (e.g. batch mode where every entry was dedup-blocked) — the log
@@ -1857,8 +1936,8 @@ def command_rewrite_entry(args):
     session-payload surface, and keeping it separate makes the dedup-driven
     "update existing instead of append" workflow read clearly in CLI logs.
     """
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, is_workspace, _target = (
+        _resolve_capture_target(args, create=True)
     )
 
     eid = (args.id or "").strip()
@@ -1870,29 +1949,28 @@ def command_rewrite_entry(args):
         return 1
 
     # Manifest bookkeeping (same shape as record).
-    manifest = read_json(paths["manifest"])
     updated_at = now_iso()
-    manifest.update(
-        {
-            "repo_root": str(repo_root),
-            "repo_key": repo_key,
-            "branch": branch_name,
-            "branch_key": branch_key,
-            "storage_root": str(storage_root),
-            "updated_at": updated_at,
-            "last_seen_head": get_head_commit(repo_root) if repo_root else None,
+    _update_capture_manifests(
+        paths,
+        is_workspace=is_workspace,
+        repo_root=repo_root,
+        repo_key=repo_key,
+        branch_name=branch_name,
+        branch_key=branch_key,
+        storage_root=storage_root,
+        updated_at=updated_at,
+        extra_manifest={
             "last_capture_kind": None,
             "last_capture_mode": "rewrite-entry",
             "last_capture_update_mode": "rewrite-entry",
-            "last_capture_targets": [{
-                "file": mutation["file"],
-                "section": mutation["section"],
-                "mode": "rewrite-entry",
-                "id": eid,
-            }],
-        }
+        },
+        touched=[{
+            "file": mutation["file"],
+            "section": mutation["section"],
+            "mode": "rewrite-entry",
+            "id": eid,
+        }],
     )
-    write_json(paths["manifest"], manifest)
 
     new_first_line = _first_nonempty_line(_strip_bullet_prefix(_first_nonempty_line(new_text)))
 
@@ -1918,8 +1996,8 @@ def command_rewrite_entry(args):
 
 
 def command_delete_entry(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, is_workspace, _target = (
+        _resolve_capture_target(args, create=True)
     )
     eid = (args.id or "").strip()
     try:
@@ -1928,27 +2006,28 @@ def command_delete_entry(args):
         print(json.dumps({"error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
 
-    manifest = read_json(paths["manifest"])
     updated_at = now_iso()
-    manifest.update({
-        "repo_root": str(repo_root),
-        "repo_key": repo_key,
-        "branch": branch_name,
-        "branch_key": branch_key,
-        "storage_root": str(storage_root),
-        "updated_at": updated_at,
-        "last_seen_head": get_head_commit(repo_root) if repo_root else None,
-        "last_capture_kind": None,
-        "last_capture_mode": "delete-entry",
-        "last_capture_update_mode": "delete-entry",
-        "last_capture_targets": [{
+    _update_capture_manifests(
+        paths,
+        is_workspace=is_workspace,
+        repo_root=repo_root,
+        repo_key=repo_key,
+        branch_name=branch_name,
+        branch_key=branch_key,
+        storage_root=storage_root,
+        updated_at=updated_at,
+        extra_manifest={
+            "last_capture_kind": None,
+            "last_capture_mode": "delete-entry",
+            "last_capture_update_mode": "delete-entry",
+        },
+        touched=[{
             "file": mutation["file"],
             "section": mutation["section"],
             "mode": "delete-entry",
             "id": eid,
         }],
-    })
-    write_json(paths["manifest"], manifest)
+    )
 
     _emit_capture_log(
         paths,
@@ -1975,10 +2054,10 @@ def command_apply_summary_output(args):
     validation_errors = summary_output_schema_errors(payload)
     if validation_errors:
         raise RuntimeError("invalid summary output: " + "; ".join(validation_errors))
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, is_workspace, target = (
+        _resolve_capture_target(args, create=True)
     )
-    worktree_writeback = _worktree_writeback_context(repo_root, repo_dir, paths, branch_name)
+    worktree_writeback = None if is_workspace else _worktree_writeback_context(repo_root, repo_dir, paths, branch_name)
 
     touched = []
     actions = []
@@ -1997,6 +2076,7 @@ def command_apply_summary_output(args):
             return
         if kind not in KIND_MAP:
             raise RuntimeError(f"unsupported kind in summary output: {kind}")
+        kind = _materialize_kind_for_target(paths, kind, target, context_dir=args.context_dir)
         body = "\n".join(normalize_items(content))
         if not body:
             return
@@ -2100,8 +2180,8 @@ def command_apply_summary_output(args):
         "term", "definition", "name", "url", "note", "label", "path", "content",
     }
     for file_key in ("decisions", "risks", "glossary", "repo_glossary"):
-        path = paths[file_key]
-        if not path.exists():
+        path = paths.get(file_key)
+        if not path or not path.exists():
             continue
         content = path.read_text(encoding="utf-8")
         prefix, sections = split_sections(content)
@@ -2155,32 +2235,22 @@ def command_apply_summary_output(args):
     updated_at = now_iso()
 
     if touched:
-        manifest = read_json(paths["manifest"])
-        manifest.update({
-            "repo_root": str(repo_root),
-            "repo_key": repo_key,
-            "branch": branch_name,
-            "branch_key": branch_key,
-            "storage_root": str(storage_root),
-            "updated_at": updated_at,
-            "last_seen_head": get_head_commit(repo_root) if repo_root else None,
-            "last_capture_kind": "summary-output",
-            "last_capture_mode": "apply-summary-output",
-            "last_capture_update_mode": "apply-summary-output",
-            "last_capture_targets": touched,
-        })
-        write_json(paths["manifest"], manifest)
-
-        repo_manifest = read_json(paths["repo_manifest"])
-        repo_manifest.update({
-            "repo_root": str(repo_root),
-            "repo_key": repo_key,
-            "storage_root": str(storage_root),
-            "updated_at": updated_at,
-            "last_seen_branch": branch_name,
-            "last_seen_head": manifest["last_seen_head"],
-        })
-        write_json(paths["repo_manifest"], repo_manifest)
+        _update_capture_manifests(
+            paths,
+            is_workspace=is_workspace,
+            repo_root=repo_root,
+            repo_key=repo_key,
+            branch_name=branch_name,
+            branch_key=branch_key,
+            storage_root=storage_root,
+            updated_at=updated_at,
+            extra_manifest={
+                "last_capture_kind": "summary-output",
+                "last_capture_mode": "apply-summary-output",
+                "last_capture_update_mode": "apply-summary-output",
+            },
+            touched=touched,
+        )
 
         _emit_capture_log(
             paths,
@@ -2219,9 +2289,12 @@ def command_apply_summary_output(args):
 
 
 def command_sync_working_tree(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, is_workspace, _target = (
+        _resolve_capture_target(args, create=True)
     )
+    if is_workspace:
+        print(json.dumps({"mode": "workspace", "workspace_dir": str(branch_dir), "skipped": True}, ensure_ascii=False))
+        return 0
     if branch_name is None:
         # no-git mode — no git facts to derive.
         print(json.dumps({"mode": "no-git", "skipped": True}, ensure_ascii=False))
@@ -2290,9 +2363,12 @@ def command_sync_working_tree(args):
 
 
 def command_record_head(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths, is_workspace, _target = (
+        _resolve_capture_target(args, create=True)
     )
+    if is_workspace:
+        print(json.dumps({"mode": "workspace", "workspace_dir": str(branch_dir), "skipped": True}, ensure_ascii=False))
+        return 0
     manifest = read_json(paths["manifest"])
     head = args.commit or (get_head_commit(repo_root) if repo_root else None)
     manifest.update(
@@ -2344,13 +2420,20 @@ def _add_common_args(parser):
     parser.add_argument("--repo", default=".", help="Path inside the target Git repository")
     parser.add_argument("--context-dir", help="User-home storage root. Defaults to ~/.dev-memory/repos")
     parser.add_argument("--branch", help="Branch name. Defaults to the current checked-out branch")
+    parser.add_argument("--workspace-dir", help="Explicit workspace memory directory override")
 
 
 @contextmanager
 def _repo_command_lock(args):
-    """Serialize capture commands per repo so read-modify-write stays coherent."""
-    _, _, _, _, _, repo_dir, _ = get_branch_paths(args.repo, args.context_dir, args.branch)
-    lock_path = repo_dir / "jobs" / "capture.lock"
+    """Serialize capture commands per repo/workspace so read-modify-write stays coherent."""
+    target = resolve_memory_target(
+        args.repo,
+        args.context_dir,
+        args.branch,
+        workspace_dir=getattr(args, "workspace_dir", None),
+        create=False,
+    )
+    lock_path = Path(target["repo_dir"]) / "jobs" / "capture.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as lock_stream:
         fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)

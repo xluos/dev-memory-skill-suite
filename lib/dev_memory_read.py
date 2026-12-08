@@ -16,10 +16,13 @@ from dev_memory_common import (  # noqa: E402
     detect_no_git_mode,
     get_branch_paths,
     read_json,
+    resolve_workspace_target,
+    workspace_archive_root_dir,
 )
 
 
 BRANCH_FILE_KEYS = (
+    "board",
     "overview",
     "progress",
     "decisions",
@@ -40,6 +43,7 @@ REPO_FILE_KEYS = (
 )
 
 READ_ORDER = (
+    "board",
     "glossary",
     "decisions",
     "risks",
@@ -54,6 +58,21 @@ READ_ORDER = (
 
 
 def _resolve_paths(repo, context_dir=None, branch=None):
+    if branch is None:
+        ws = resolve_workspace_target(repo, context_dir=context_dir)
+        if ws is not None:
+            return {
+                "mode": "workspace",
+                "workspace": ws,
+                "repo_root": ws["workspace_root"],
+                "branch_name": f"workspace:{ws['workspace_name']}",
+                "branch_key": ws["workspace_key"],
+                "storage_root": ws["workspace_storage_root"],
+                "repo_key": ws["workspace_key"],
+                "repo_dir": ws["workspace_dir"],
+                "branch_dir": ws["workspace_dir"],
+                "paths": ws["paths"],
+            }
     repo_path = Path(repo).expanduser().resolve()
     if detect_no_git_mode(repo_path) and not (
         (repo_path / DEV_MEMORY_ID_FILE).exists()
@@ -68,6 +87,8 @@ def _resolve_paths(repo, context_dir=None, branch=None):
     )
     paths = asset_paths(repo_dir, branch_dir)
     return {
+        "mode": "no-git" if branch_name is None else "branch",
+        "workspace": None,
         "repo_root": repo_root,
         "branch_name": branch_name,
         "branch_key": branch_key,
@@ -131,8 +152,30 @@ def _dedupe_paths(paths):
 def _scope_files(resolved, scope):
     paths = resolved["paths"]
     repo_dir = resolved["repo_dir"]
-    branch_dir = resolved["branch_dir"]
     files = []
+
+    if resolved.get("mode") == "workspace":
+        ws = resolved["workspace"]
+        if scope in ("branch", "current", "all-branches", "all"):
+            files.extend(paths[key] for key in BRANCH_FILE_KEYS if key in paths)
+        if scope in ("repo", "current", "all-branches", "all"):
+            for r in ws.get("repos") or []:
+                rpaths = r.get("repo_paths") or {}
+                files.extend(rpaths[key] for key in REPO_FILE_KEYS if key in rpaths)
+        if scope in ("archived", "all"):
+            archived_ws_dir = workspace_archive_root_dir(ws["workspace_storage_root"])
+            if archived_ws_dir.exists():
+                for child in sorted(archived_ws_dir.iterdir(), key=lambda p: p.name):
+                    if child.is_dir():
+                        files.extend(_memory_files_for_dir(child))
+            if scope == "all":
+                for r in ws.get("repos") or []:
+                    r_archived = Path(r["repo_dir"]) / "branches" / "_archived"
+                    if r_archived.exists():
+                        for child in sorted(r_archived.iterdir(), key=lambda p: p.name):
+                            if child.is_dir():
+                                files.extend(_memory_files_for_dir(child))
+        return [p for p in _dedupe_paths(files) if p.exists() and p.is_file()]
 
     if scope in ("branch", "current"):
         files.extend(paths[key] for key in BRANCH_FILE_KEYS)
@@ -201,7 +244,74 @@ def _context_lines(lines, line_no, radius):
 def command_show(args):
     resolved = _resolve_paths(args.repo, args.context_dir, args.branch)
     paths = resolved["paths"]
+    if resolved.get("mode") == "workspace":
+        ws = resolved["workspace"]
+        mounted_repos = []
+        recommended = []
+        if "board" in paths and paths["board"].exists():
+            recommended.append({"key": "board", "path": str(paths["board"]), "exists": True})
+        recommended.extend(
+            {"key": key, "path": str(paths[key]), "exists": paths[key].exists()}
+            for key in READ_ORDER
+            if key != "board" and key in paths
+        )
+        for r in ws.get("repos") or []:
+            rpaths = r.get("repo_paths") or {}
+            repo_files = _existing_files(rpaths, REPO_FILE_KEYS)
+            mounted_repos.append({
+                "name": r["name"],
+                "repo_key": r["repo_key"],
+                "branch": r["branch"],
+                "path": r["path"],
+                "realpath": r["realpath"],
+                "repo_dir": r["repo_dir"],
+                "repo_exists": (Path(r["repo_dir"]) / "repo").is_dir(),
+                "repo_files": repo_files,
+            })
+            for rkey in ("repo_decisions", "repo_glossary", "repo_overview"):
+                if rkey in rpaths:
+                    recommended.append({
+                        "key": f"{r['name']}:{rkey}",
+                        "repo": r["name"],
+                        "path": str(rpaths[rkey]),
+                        "exists": rpaths[rkey].exists(),
+                    })
+        ws_files = _existing_files(paths, BRANCH_FILE_KEYS)
+        payload = {
+            "mode": "workspace",
+            "workspace_root": str(ws["workspace_root"]),
+            "workspace_name": ws["workspace_name"],
+            "workspace_key": ws["workspace_key"],
+            "workspace_dir": str(ws["workspace_dir"]),
+            "current_repo": ws["current_repo"]["name"] if ws.get("current_repo") else None,
+            "repo_root": str(ws["workspace_root"]),
+            "repo_key": ws["workspace_key"],
+            "branch": resolved["branch_name"],
+            "branch_key": resolved["branch_key"],
+            "storage_root": str(ws["workspace_storage_root"]),
+            "repo_dir": str(ws["workspace_dir"]),
+            "branch_dir": str(ws["workspace_dir"]),
+            "repo_exists": ws["workspace_dir"].exists(),
+            "branch_exists": ws["workspace_dir"].exists(),
+            "recommended_read_order": recommended,
+            "workspace_files": ws_files,
+            "branch_files": ws_files,
+            "mounted_repos": mounted_repos,
+            "existing_branches": [],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    recommended = []
+    if "board" in paths and paths["board"].exists():
+        recommended.append({"key": "board", "path": str(paths["board"]), "exists": True})
+    recommended.extend(
+        {"key": key, "path": str(paths[key]), "exists": paths[key].exists()}
+        for key in READ_ORDER
+        if key != "board" and key in paths
+    )
     payload = {
+        "mode": resolved.get("mode", "branch"),
         "repo_root": str(resolved["repo_root"]),
         "repo_key": resolved["repo_key"],
         "branch": resolved["branch_name"],
@@ -211,11 +321,7 @@ def command_show(args):
         "branch_dir": str(resolved["branch_dir"]),
         "repo_exists": resolved["repo_dir"].exists(),
         "branch_exists": resolved["branch_dir"].exists(),
-        "recommended_read_order": [
-            {"key": key, "path": str(paths[key]), "exists": paths[key].exists()}
-            for key in READ_ORDER
-            if key in paths
-        ],
+        "recommended_read_order": recommended,
         "branch_files": _existing_files(paths, BRANCH_FILE_KEYS),
         "repo_files": _existing_files(paths, REPO_FILE_KEYS),
         "existing_branches": _existing_branch_dirs(resolved["repo_dir"]),

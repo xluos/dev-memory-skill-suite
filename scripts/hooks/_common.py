@@ -12,11 +12,13 @@ from pathlib import Path
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-REPO_ROOT = Path(
+_RAW_REPO_ENV = (
     os.environ.get("DEV_MEMORY_HOOK_REPO_ROOT")
     or os.environ.get("DEV_ASSETS_HOOK_REPO_ROOT")
     or "."
-).expanduser().resolve()
+)
+RAW_REPO_ROOT = Path(os.path.abspath(os.path.expanduser(_RAW_REPO_ENV)))
+REPO_ROOT = RAW_REPO_ROOT.resolve()
 LIB_ROOT = PACKAGE_ROOT / "lib"
 if str(LIB_ROOT) not in sys.path:
     sys.path.insert(0, str(LIB_ROOT))
@@ -31,6 +33,16 @@ from dev_memory_common import (
     get_branch_paths,
     list_repos_in_workspace,
     now_iso,
+    resolve_workspace_target,
+    run_git,
+    workspace_archive_root_dir,
+)
+from dev_memory_board import (
+    board_claim,
+    get_board_revision,
+    read_board_state,
+    render_board_delta,
+    render_board_markdown,
 )
 from dev_memory_summary import extract_core_payload
 
@@ -135,7 +147,7 @@ def is_antigravity_hook(hook_input=None):
     )
 
 
-def _hook_workspace_cwd(hook_input):
+def _hook_workspace_raw_cwd(hook_input):
     if not isinstance(hook_input, dict):
         return None
     candidates = [hook_input.get("cwd")]
@@ -144,10 +156,15 @@ def _hook_workspace_cwd(hook_input):
         candidates.extend(workspace_paths)
     for item in candidates:
         if isinstance(item, str) and item.strip():
-            path = Path(item.strip()).expanduser()
-            if path.exists() and path.is_dir():
-                return path.resolve()
+            raw = Path(os.path.abspath(os.path.expanduser(item.strip())))
+            if raw.exists() and raw.is_dir():
+                return raw
     return None
+
+
+def _hook_workspace_cwd(hook_input):
+    raw = _hook_workspace_raw_cwd(hook_input)
+    return raw.resolve() if raw is not None else None
 
 
 def set_repo_root_from_hook_input(hook_input):
@@ -157,12 +174,13 @@ def set_repo_root_from_hook_input(hook_input):
     containing hooks.json (~/.gemini/config), while passing the agent's real
     working directory in stdin JSON (`cwd` and `workspacePaths`).
     """
-    global REPO_ROOT
+    global REPO_ROOT, RAW_REPO_ROOT
     if os.environ.get("DEV_MEMORY_HOOK_REPO_EXPLICIT") == "1":
         return REPO_ROOT
-    resolved = _hook_workspace_cwd(hook_input)
-    if resolved is not None:
-        REPO_ROOT = resolved
+    raw = _hook_workspace_raw_cwd(hook_input)
+    if raw is not None:
+        RAW_REPO_ROOT = raw
+        REPO_ROOT = raw.resolve()
     return REPO_ROOT
 
 
@@ -216,6 +234,28 @@ def resolve_assets():
 
 def is_workspace_mode():
     return detect_workspace_mode(str(REPO_ROOT))
+
+
+def resolve_active_workspace():
+    ws = resolve_workspace_target(str(RAW_REPO_ROOT))
+    if ws is None and str(REPO_ROOT) != str(RAW_REPO_ROOT):
+        ws = resolve_workspace_target(str(REPO_ROOT))
+    return ws
+
+
+def workspace_to_assets(ws):
+    return {
+        "mode": "workspace",
+        "repo_root": ws["workspace_root"],
+        "repo_key": ws["workspace_key"],
+        "branch_name": f"workspace:{ws['workspace_name']}",
+        "branch_key": ws["workspace_key"],
+        "storage_root": ws["storage_root"],
+        "repo_dir": ws["workspace_dir"],
+        "branch_dir": ws["workspace_dir"],
+        "paths": ws["paths"],
+        "workspace": ws,
+    }
 
 
 def is_no_git_mode():
@@ -619,6 +659,26 @@ def _build_context_from_assets(assets, *, full=True, heading=None, brief_profile
     # the footer's directory header (.../branches/<branch>/).
 
     any_truncated = False
+
+    # Inject live collaborative whiteboard at highest priority when active.
+    board_state_path = paths.get("board_state")
+    if board_state_path is not None and board_state_path.is_file():
+        bstate = read_board_state(board_state_path)
+        if bstate.get("revision", 0) > 0:
+            board_md = render_board_markdown(bstate, branch_name=assets.get("branch_name"))
+            if "（暂无活跃认领）" not in board_md or any(
+                it.get("status") == "active" for it in bstate.get("items", [])
+            ):
+                limit_lines, limit_chars = (40, 3200) if full else (12, 900)
+                compacted_board, board_trunc = compact_body(
+                    board_md, max_lines=limit_lines, max_chars=limit_chars
+                )
+                if compacted_board:
+                    bblock = f"<live_board>\n{compacted_board}\n</live_board>"
+                    if board_trunc:
+                        bblock += "\n↪ 完整: board.md"
+                        any_truncated = True
+                    parts.append(bblock)
     for title, body, file_key, source_title, wrapper in sections:
         if not body:
             continue
@@ -665,6 +725,7 @@ def _build_context_from_assets(assets, *, full=True, heading=None, brief_profile
         )
 
         branch_specs = (
+            ("board", "实时协同白板（多会话共享，运行中自动增量同步）"),
             ("progress", "hot 层：当前进展 + 下一步 + 自动同步区"),
             ("risks", "hot 层：阻塞 + 后续注意点"),
             ("decisions", "决策背景（为什么这么做）"),
@@ -685,6 +746,8 @@ def _build_context_from_assets(assets, *, full=True, heading=None, brief_profile
             for key, label in specs:
                 p = paths.get(key)
                 if p is None:
+                    continue
+                if key == "board" and not p.exists():
                     continue
                 if common_dir is None:
                     common_dir = p.parent
@@ -813,6 +876,168 @@ def build_workspace_start_context():
         )
     header = "\n".join(header_parts)
     return header + "\n\n---\n\n" + "\n\n---\n\n".join(sections)
+
+
+_WORKSPACE_DEMAND_SECTION_KEYS = tuple(
+    item for item in _FULL_SECTION_KEYS if item[0] not in _REPO_LEVEL_KEYS
+)
+
+
+def build_first_class_workspace_context(ws):
+    """SessionStart context for first-class workspace mode.
+
+    Injects:
+    1. Live collaborative whiteboard (<live_board>) at highest priority.
+    2. Unified workspace demand-layer memory (overview / decisions / risks / glossary / progress).
+    3. Compact repo/ shared-layer summaries from each mounted subrepo.
+    """
+    ws_dir = ws["workspace_dir"]
+    if not ws_dir.exists() or not ws.get("initialized"):
+        return (
+            f"检测到工作区 `{ws['workspace_name']}` 尚未初始化记忆骨架。"
+            "请运行 `dev-memory-cli workspace init` 初始化工作区需求记忆。"
+        )
+
+    paths = ws["paths"]
+    repos = ws.get("repos") or []
+    current_repo = ws.get("current_repo")
+    scope_label = f"workspace:{ws['workspace_name']}"
+    repo_names_label = ", ".join(f"`{r['name']}`" for r in repos) if repos else "(无子仓)"
+
+    header_lines = [
+        f"已加载 dev-memory 工作区需求记忆：`{ws['workspace_name']}` @ `{ws['workspace_root']}`",
+        f"关联子仓（{len(repos)}）：{repo_names_label}",
+    ]
+    if current_repo:
+        branch_part = f" @ `{current_repo['branch']}`" if current_repo.get("branch") else ""
+        header_lines.append(f"当前所在子仓：`{current_repo['name']}`{branch_part}（已归口至工作区需求记忆）")
+
+    parts = ["\n".join(header_lines)]
+    any_truncated = False
+
+    # 1. Live collaborative whiteboard at highest priority.
+    board_state_path = paths.get("board_state")
+    if board_state_path is not None and board_state_path.is_file():
+        bstate = read_board_state(board_state_path)
+        if bstate.get("revision", 0) > 0:
+            board_md = render_board_markdown(bstate, branch_name=scope_label)
+            if "（暂无活跃认领）" not in board_md or any(
+                it.get("status") == "active" for it in bstate.get("items", [])
+            ):
+                compacted_board, board_trunc = compact_body(board_md, max_lines=40, max_chars=3200)
+                if compacted_board:
+                    bblock = f"<live_board>\n{compacted_board}\n</live_board>"
+                    if board_trunc:
+                        bblock += "\n↪ 完整: board.md"
+                        any_truncated = True
+                    parts.append(bblock)
+
+    # 2. Workspace demand-layer sections.
+    sections = _extract_sections(paths, _WORKSPACE_DEMAND_SECTION_KEYS, repo_newest_first=True)
+    for title, body, file_key, source_title, wrapper in sections:
+        if not body:
+            continue
+        if (file_key, source_title) in _FULL_SECTION_QUOTAS:
+            eff_lines, eff_chars = _FULL_SECTION_QUOTAS[(file_key, source_title)]
+        else:
+            eff_lines, eff_chars = (8, 700)
+        prefer_recent = (file_key, source_title) in _RECENT_FIRST_SECTIONS
+        if prefer_recent:
+            compacted, truncated = compact_recent_body(body, max_lines=eff_lines, max_chars=eff_chars)
+        else:
+            compacted, truncated = compact_body(body, max_lines=eff_lines, max_chars=eff_chars)
+        if wrapper:
+            block = f"<{wrapper}>\n{compacted}\n</{wrapper}>"
+        else:
+            block = f"{title}:\n{compacted}"
+        if truncated:
+            file_path = paths.get(file_key)
+            if file_path is not None:
+                block += f"\n↪ 完整: {file_path.name}"
+            any_truncated = True
+        parts.append(block)
+
+    # 3. Compact repo/ shared-layer summaries across mounted subrepos.
+    repo_blocks = []
+    for r in repos:
+        rpaths = r.get("repo_paths") or {}
+        sub_parts = []
+        for rkey, rlabel, rtag in (
+            ("repo_decisions", "跨分支通用决策", "shared_decisions"),
+            ("repo_glossary", "仓库共享术语与入口", "long_term_context"),
+            ("repo_overview", "仓库概览", None),
+        ):
+            rpath = rpaths.get(rkey)
+            if not rpath or not Path(rpath).is_file():
+                continue
+            rbody = extract_repo_file_body(Path(rpath), newest_first=(rkey in {"repo_decisions", "repo_glossary"}))
+            if not rbody:
+                continue
+            rcomp, rtrunc = compact_recent_body(rbody, max_lines=10, max_chars=900) if rkey != "repo_overview" else compact_body(rbody, max_lines=8, max_chars=700)
+            if rtag:
+                rchunk = f"<{rtag} repo=\"{r['name']}\">\n{rcomp}\n</{rtag}>"
+            else:
+                rchunk = f"{rlabel}:\n{rcomp}"
+            if rtrunc:
+                rchunk += f"\n↪ 完整: {Path(rpath).name}"
+                any_truncated = True
+            sub_parts.append(rchunk)
+        if sub_parts:
+            branch_tag = f" @ `{r['branch']}`" if r.get("branch") else ""
+            repo_blocks.append(f"### `{r['name']}`{branch_tag}\n\n" + "\n\n".join(sub_parts))
+    if repo_blocks:
+        parts.append("## 子仓库长期共享层（repo/）\n\n" + "\n\n".join(repo_blocks))
+
+    # 4. Compact footer with authoritative paths.
+    ws_specs = (
+        ("board", "实时协同白板（多会话共享，运行中自动增量同步）"),
+        ("progress", "hot 层：工作区索引 + 自动同步区"),
+        ("risks", "hot 层：阻塞 + 后续注意点"),
+        ("decisions", "全栈需求决策背景"),
+        ("glossary", "术语 + 源资料入口"),
+        ("overview", "工作区概览（目标 / 范围 / 约束）"),
+        ("log", "事件日志（append-only）"),
+    )
+    ws_lines = []
+    for key, label in ws_specs:
+        p = paths.get(key)
+        if p is None:
+            continue
+        if key == "board" and not p.exists():
+            continue
+        ws_lines.append(f"- {p.name} — {label}")
+
+    footer_lines = [
+        "---",
+        "SessionStart 注入的浓缩摘要 — "
+        + ("上文标注 ↪ 的段落已截断，详情 Read 对应文件。" if any_truncated else "需要更多细节时直接 Read 下面列出的文件。"),
+        "",
+        f"工作区需求层 `{ws_dir}/`：",
+        *ws_lines,
+    ]
+    if repos:
+        footer_lines.extend(["", "挂载子仓 repo 共享层："])
+        for r in repos:
+            repo_shared_dir = Path(r["repo_dir"]) / "repo"
+            footer_lines.append(f"- `{r['name']}` → `{repo_shared_dir}/` (decisions.md / glossary.md / overview.md)")
+    archive_dir = workspace_archive_root_dir(ws["workspace_storage_root"])
+    footer_lines.extend([
+        "",
+        f"归档工作区查询：`grep -r 'KEYWORD' {archive_dir}/`",
+    ])
+    health_notes = _branch_health_warnings(paths)
+    if health_notes:
+        footer_lines.extend([
+            "",
+            "记忆健康提示：" + "；".join(health_notes)
+            + "。建议运行 `dev-memory-cli tidy prepare` 或 `dev-memory-cli session-scan daily` 清理压缩。",
+        ])
+    footer_lines.extend([
+        "",
+        "多端实时协作读写白板使用 `dev-memory-board`；主动查旧记忆使用 `dev-memory-read`。",
+    ])
+    parts.append("\n".join(footer_lines))
+    return "\n\n".join(parts)
 
 
 def record_head_all_repos():
@@ -1005,6 +1230,8 @@ def record_session_start_injected(assets, hook_input):
     if not source:
         return None
     marker_path = _session_start_marker_path(assets, source)
+    board_state_path = (assets.get("paths") or {}).get("board_state")
+    board_rev = get_board_revision(board_state_path) if board_state_path else 0
     payload = {
         "schema_version": 1,
         "event": "SessionStart",
@@ -1015,9 +1242,171 @@ def record_session_start_injected(assets, hook_input):
         "session_id": hook_session_id(hook_input),
         "transcript_path": _hook_transcript_path(hook_input),
         "injected_at": now_iso(),
+        "board_rev": board_rev,
     }
     _atomic_write_json(marker_path, payload)
     return marker_path
+
+
+def read_session_board_rev(assets, hook_input):
+    source = _session_start_source(hook_input)
+    if not source:
+        return 0
+    marker_path = _session_start_marker_path(assets, source)
+    if not marker_path.is_file():
+        return 0
+    try:
+        data = json.loads(marker_path.read_text(encoding="utf-8"))
+        return int(data.get("board_rev") or 0) if isinstance(data, dict) else 0
+    except Exception:
+        return 0
+
+
+def update_session_board_rev(assets, hook_input, rev):
+    source = _session_start_source(hook_input)
+    if not source:
+        return None
+    marker_path = _session_start_marker_path(assets, source)
+    payload = {}
+    if marker_path.is_file():
+        try:
+            loaded = json.loads(marker_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        except Exception:
+            payload = {}
+    payload.update({
+        "schema_version": 1,
+        "repo_root": str(assets.get("repo_root")),
+        "repo_key": assets.get("repo_key"),
+        "branch": assets.get("branch_name"),
+        "branch_key": assets.get("branch_key"),
+        "session_id": hook_session_id(hook_input),
+        "transcript_path": _hook_transcript_path(hook_input),
+        "board_rev": int(rev),
+        "board_synced_at": now_iso(),
+    })
+    _atomic_write_json(marker_path, payload)
+    return marker_path
+
+
+def build_board_delta_for_assets(assets, hook_input):
+    """Return incremental whiteboard delta for an active session, or empty string if unchanged."""
+    if not assets or not assets["branch_dir"].exists():
+        return ""
+    board_state_path = (assets.get("paths") or {}).get("board_state")
+    if board_state_path is None or not board_state_path.is_file():
+        return ""
+    state = read_board_state(board_state_path)
+    current_rev = int(state.get("revision") or 0)
+    if current_rev <= 0:
+        return ""
+    last_rev = read_session_board_rev(assets, hook_input)
+    if current_rev <= last_rev:
+        return ""
+    delta = render_board_delta(state, last_rev)
+    update_session_board_rev(assets, hook_input, current_rev)
+    return delta
+
+
+def build_workspace_board_delta(hook_input):
+    blocks = []
+    for repo_path in list_workspace_repos():
+        try:
+            assets = resolve_assets_for(repo_path)
+            delta = build_board_delta_for_assets(assets, hook_input)
+            if delta:
+                blocks.append(f"## `{repo_path.name}` @ `{assets['branch_name']}`\n{delta}")
+        except Exception:
+            continue
+    return "\n\n".join(blocks)
+
+
+def _dirty_files_for_repo(repo_root):
+    res = run_git(["status", "--porcelain"], cwd=repo_root, check=False)
+    if res.returncode != 0 or not res.stdout:
+        return []
+    files = []
+    for raw in res.stdout.splitlines():
+        if len(raw) < 4:
+            continue
+        path_part = raw[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if path_part:
+            files.append(path_part)
+    return files[:8]
+
+
+def heartbeat_board_from_stop(assets, hook_input):
+    """Refresh active session claim with current dirty files on Stop (no LLM, quiet when unchanged)."""
+    if not assets or not assets["branch_dir"].exists():
+        return None
+    paths = assets.get("paths") or {}
+    board_exists = bool(paths.get("board_state") and paths["board_state"].is_file())
+    dirty = _dirty_files_for_repo(assets["repo_root"]) if assets.get("branch_name") else []
+    if not board_exists and not dirty:
+        return None
+    client = "antigravity" if is_antigravity_hook(hook_input) else (
+        os.environ.get("DEV_MEMORY_HOOK_CLIENT", "").strip().lower() or "agent"
+    )
+    session_id = hook_session_id(hook_input) or ""
+    if not session_id and not dirty:
+        return None
+    return board_claim(
+        paths,
+        assets["branch_dir"],
+        assets.get("branch_name"),
+        actor=client,
+        files=dirty,
+        session_id=session_id,
+        heartbeat_only=True,
+    )
+
+
+def heartbeat_board_from_stop_workspace(ws, hook_input):
+    """Refresh workspace live whiteboard claim with dirty files prefixed by <repo_name>/."""
+    if not ws or not ws["workspace_dir"].exists():
+        return None
+    paths = ws.get("paths") or {}
+    board_exists = bool(paths.get("board_state") and paths["board_state"].is_file())
+
+    current_repo = ws.get("current_repo")
+    target_repos = [current_repo] if current_repo else (ws.get("repos") or [])
+    dirty = []
+    for r in target_repos:
+        if not r:
+            continue
+        r_root = r.get("realpath") or r.get("path")
+        r_name = r.get("name") or ""
+        if not r_root or not r_name:
+            continue
+        for rel in _dirty_files_for_repo(r_root):
+            dirty.append(f"{r_name}/{rel}")
+            if len(dirty) >= 12:
+                break
+        if len(dirty) >= 12:
+            break
+
+    if not board_exists and not dirty:
+        return None
+    client = "antigravity" if is_antigravity_hook(hook_input) else (
+        os.environ.get("DEV_MEMORY_HOOK_CLIENT", "").strip().lower() or "agent"
+    )
+    session_id = hook_session_id(hook_input) or ""
+    if not session_id and not dirty:
+        return None
+    scope = current_repo["name"] if current_repo else ""
+    return board_claim(
+        paths,
+        ws["workspace_dir"],
+        f"workspace:{ws['workspace_name']}",
+        actor=client,
+        scope=scope,
+        files=dirty,
+        session_id=session_id,
+        heartbeat_only=True,
+    )
 
 
 def _transcript_state(transcript_path):
@@ -1102,6 +1491,9 @@ transcript 过滤（extract-core 已执行；这里是核对规则）：
 - 已完成且不再影响后续工作的状态，不要追加——通过 rewrite-entry/tidy 删除旧条目。
 - 旧结论失效时优先 rewrite-entry 或 tidy 删除，不要追加一条相反结论让两条并存。
 - decision / risk / glossary 是累计条目，注意避免重复。
+- 重点关注高复用经验：用户明确纠正的 Badcase（错因 + 正确做法）、已验证可复用的标准步骤（Goodcase/SOP）、反复强调的协作偏好与方案取舍理由。
+- 不适合沉淀的三类噪声必须跳过：① 只发生一次且无法复现的偶发现象；② 无事实/代码/报错证据支撑的主观猜测；③ 随版本快速变化且无法标注适用条件或有效期的结论。
+- 临时绕法或阶段性坑点如有明确时效，可在正文末尾标注 `[valid-until: YYYY-MM-DD]`。
 - 只在确有新增或更新时写入。没有有效新增时只输出 `skip_reason`，代码会把 job 标记为 skipped。
 - 不要写”当前进展”、”下一步”、”当前阶段”等时效性状态——这些天然会过期；记忆应聚焦稳定的决策、约束、上下文和参考信息。
 

@@ -17,7 +17,15 @@ import sys
 import time
 from pathlib import Path
 
-from dev_memory_common import PLACEHOLDER_MARKERS, get_branch_paths, now_iso
+from dev_memory_board import board_prune, read_board_state
+from dev_memory_common import (
+    PLACEHOLDER_MARKERS,
+    asset_paths,
+    get_branch_paths,
+    get_workspace_storage_root,
+    now_iso,
+    workspace_asset_paths,
+)
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 CAPTURE_SCRIPT = PACKAGE_ROOT / "lib" / "dev_memory_capture.py"
@@ -29,7 +37,7 @@ EMPTY_SENTINELS = (
     "尚未检测到 HEAD",
 )
 REPO_SEMANTIC_FILES = ("overview.md", "decisions.md", "glossary.md")
-BRANCH_SEMANTIC_FILES = ("overview.md", "decisions.md", "risks.md", "glossary.md", "unsorted.md")
+BRANCH_SEMANTIC_FILES = ("board.md", "overview.md", "decisions.md", "risks.md", "glossary.md", "unsorted.md")
 BRANCH_BACKUP_FILES = ("overview.md", "decisions.md", "risks.md", "glossary.md", "unsorted.md", "pending-promotion.md")
 TIDY_GROUPS = (
     ("decisions", ("decision",)),
@@ -85,7 +93,7 @@ def _count_semantic_blocks(path: Path) -> int:
         if not sec.startswith("## "):
             continue
         title, _, content = sec.partition("\n")
-        if title.strip() in ("## 仓库", "## 分支", "## 元信息"):
+        if title.strip() in ("## 仓库", "## 分支", "## 元信息", "## 工作区", "## 关联仓库"):
             continue
         cleaned = re.sub(r"<!--.*?-->", "", content, flags=re.S).strip()
         lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
@@ -221,49 +229,117 @@ def detect_repo_key_drift(storage_root=None):
 def cleanup_placeholder_entries(storage_root=None, *, dry_run=False):
     """Deterministically remove obvious schema placeholder lines (e.g. `- 可独立理解的完整结论`)."""
     root = Path(storage_root) if storage_root else _storage_root()
+    ws_root = get_workspace_storage_root(context_dir=root)
     cleaned = []
-    if not root.is_dir():
-        return {"cleaned_count": 0, "files": cleaned, "dry_run": bool(dry_run)}
-    for repo_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-        bdir = repo_dir / "branches"
-        if not bdir.is_dir():
-            continue
-        for branch_dir in sorted(p for p in bdir.iterdir() if p.is_dir() and p.name != "_archived"):
-            for fn in ("decisions.md", "risks.md", "glossary.md"):
-                fpath = branch_dir / fn
-                if not fpath.is_file():
+
+    def _clean_dir(target_dir, *, owner_key, branch_key):
+        for fn in ("decisions.md", "risks.md", "glossary.md"):
+            fpath = target_dir / fn
+            if not fpath.is_file():
+                continue
+            try:
+                raw = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            lines = raw.splitlines(keepends=True)
+            kept = []
+            removed = 0
+            for line in lines:
+                stripped = re.sub(r"^[\s\-*]+", "", line).strip()
+                if stripped in EXACT_DIRTY_PLACEHOLDERS:
+                    removed += 1
                     continue
-                try:
-                    raw = fpath.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
-                    continue
-                lines = raw.splitlines(keepends=True)
-                kept = []
-                removed = 0
-                for line in lines:
-                    stripped = re.sub(r"^[\s\-*]+", "", line).strip()
-                    if stripped in EXACT_DIRTY_PLACEHOLDERS:
-                        removed += 1
-                        continue
-                    kept.append(line)
-                if removed:
-                    new_text = re.sub(r"\n{3,}", "\n\n", "".join(kept))
-                    cleaned.append({
-                        "repo_key": repo_dir.name,
-                        "branch_key": branch_dir.name,
-                        "file": fn,
-                        "path": str(fpath),
-                        "removed_lines": removed,
-                    })
-                    if not dry_run:
-                        stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S")
-                        bkp = branch_dir / "artifacts" / "history" / f"placeholder-cleanup-{stamp}"
-                        bkp.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(fpath, bkp / fn)
-                        fpath.write_text(new_text, encoding="utf-8")
+                kept.append(line)
+            if removed:
+                new_text = re.sub(r"\n{3,}", "\n\n", "".join(kept))
+                cleaned.append({
+                    "repo_key": owner_key,
+                    "branch_key": branch_key,
+                    "file": fn,
+                    "path": str(fpath),
+                    "removed_lines": removed,
+                })
+                if not dry_run:
+                    stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S")
+                    bkp = target_dir / "artifacts" / "history" / f"placeholder-cleanup-{stamp}"
+                    bkp.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fpath, bkp / fn)
+                    fpath.write_text(new_text, encoding="utf-8")
+
+    if root.is_dir():
+        for repo_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            bdir = repo_dir / "branches"
+            if not bdir.is_dir():
+                continue
+            for branch_dir in sorted(p for p in bdir.iterdir() if p.is_dir() and p.name != "_archived"):
+                _clean_dir(branch_dir, owner_key=repo_dir.name, branch_key=branch_dir.name)
+
+    if ws_root.is_dir():
+        for ws_dir in sorted(p for p in ws_root.iterdir() if p.is_dir() and p.name != "_archived"):
+            _clean_dir(ws_dir, owner_key=ws_dir.name, branch_key=ws_dir.name)
+
     return {
         "cleaned_count": sum(item["removed_lines"] for item in cleaned),
         "files": cleaned,
+        "dry_run": bool(dry_run),
+    }
+
+
+def prune_stale_boards(storage_root=None, *, max_age_hours=48, dry_run=False):
+    """Prune resolved/promoted/expired entries from live whiteboards across active branches and workspaces."""
+    root = Path(storage_root) if storage_root else _storage_root()
+    ws_root = get_workspace_storage_root(context_dir=root)
+    pruned = []
+    if root.is_dir():
+        for repo_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            bdir = repo_dir / "branches"
+            branch_dirs = []
+            if bdir.is_dir():
+                branch_dirs.extend(sorted(p for p in bdir.iterdir() if p.is_dir() and p.name != "_archived"))
+            no_git_state = repo_dir / "repo" / "board-state.json"
+            if no_git_state.is_file():
+                branch_dirs.append(repo_dir / "repo")
+            for branch_dir in branch_dirs:
+                state_path = branch_dir / "board-state.json"
+                if not state_path.is_file():
+                    continue
+                manifest = _read_json(branch_dir / "manifest.json", {}) or {}
+                branch_name = None if branch_dir == (repo_dir / "repo") else (manifest.get("branch") or branch_dir.name.replace("__", "/"))
+                paths = asset_paths(repo_dir, branch_dir)
+                res = board_prune(paths, branch_dir, branch_name, max_age_hours=max_age_hours, dry_run=dry_run)
+                if res["removed_items"] or res["removed_claims"]:
+                    pruned.append({
+                        "mode": "no-git" if branch_name is None else "branch",
+                        "repo_key": repo_dir.name,
+                        "branch": branch_name,
+                        "removed_items": res["removed_items"],
+                        "removed_claims": res["removed_claims"],
+                    })
+
+    if ws_root.is_dir():
+        for ws_dir in sorted(p for p in ws_root.iterdir() if p.is_dir() and p.name != "_archived"):
+            state_path = ws_dir / "board-state.json"
+            if not state_path.is_file():
+                continue
+            manifest = _read_json(ws_dir / "manifest.json", {}) or {}
+            ws_label = f"workspace:{manifest.get('workspace_name') or ws_dir.name}"
+            paths = workspace_asset_paths(ws_dir)
+            res = board_prune(paths, ws_dir, ws_label, max_age_hours=max_age_hours, dry_run=dry_run)
+            if res["removed_items"] or res["removed_claims"]:
+                pruned.append({
+                    "mode": "workspace",
+                    "workspace_key": ws_dir.name,
+                    "repo_key": ws_dir.name,
+                    "branch": ws_label,
+                    "removed_items": res["removed_items"],
+                    "removed_claims": res["removed_claims"],
+                })
+
+    return {
+        "pruned_boards": len(pruned),
+        "removed_items": sum(item["removed_items"] for item in pruned),
+        "removed_claims": sum(item["removed_claims"] for item in pruned),
+        "boards": pruned,
         "dry_run": bool(dry_run),
     }
 
@@ -316,30 +392,70 @@ def discover_changed_tidy_targets(
     Unchanged normal-sized repos/branches are never touched.
     """
     root = Path(storage_root) if storage_root else _storage_root()
+    ws_root = get_workspace_storage_root(context_dir=root)
     state = tidy_state if isinstance(tidy_state, dict) else {}
     now = time.time() if now_epoch is None else float(now_epoch)
     cutoff = now - max(1, float(lookback_hours)) * 3600
     bloat_cutoff = now - max(1, float(bloat_recheck_days)) * 86400
     candidates = []
     skipped_unchanged = 0
-    if not root.is_dir():
-        return [], 0
 
-    for repo_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-        repo_manifest = _read_json(repo_dir / "repo" / "manifest.json", {}) or {}
-        repo_root = repo_manifest.get("repo_root")
-        if not isinstance(repo_root, str) or not Path(repo_root).is_dir():
-            continue
-        bdir = repo_dir / "branches"
-        if not bdir.is_dir():
-            continue
-        for branch_dir in sorted(p for p in bdir.iterdir() if p.is_dir() and p.name != "_archived"):
-            bmanifest = _read_json(branch_dir / "manifest.json", {}) or {}
-            branch_name = bmanifest.get("branch") or branch_dir.name
-            fp, latest_mtime, total_blocks, total_bytes = _branch_semantic_fingerprint(repo_dir, branch_dir)
+    if root.is_dir():
+        for repo_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            repo_manifest = _read_json(repo_dir / "repo" / "manifest.json", {}) or {}
+            repo_root = repo_manifest.get("repo_root")
+            if not isinstance(repo_root, str) or not Path(repo_root).is_dir():
+                continue
+            bdir = repo_dir / "branches"
+            if not bdir.is_dir():
+                continue
+            for branch_dir in sorted(p for p in bdir.iterdir() if p.is_dir() and p.name != "_archived"):
+                bmanifest = _read_json(branch_dir / "manifest.json", {}) or {}
+                branch_name = bmanifest.get("branch") or branch_dir.name
+                fp, latest_mtime, total_blocks, total_bytes = _branch_semantic_fingerprint(repo_dir, branch_dir)
+                if total_blocks < min_blocks:
+                    continue
+                target_key = f"{repo_dir.name}::{branch_dir.name}"
+                prev = state.get(target_key) or {}
+                prev_tidied_epoch = 0.0
+                if isinstance(prev.get("tidied_at"), str):
+                    try:
+                        prev_tidied_epoch = dt.datetime.fromisoformat(prev["tidied_at"].replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        prev_tidied_epoch = 0.0
+                is_bloated = total_bytes >= bloat_bytes or total_blocks >= bloat_blocks
+                bloat_due = is_bloated and prev_tidied_epoch < bloat_cutoff
+                recently_changed = (prev.get("fingerprint") != fp) and (latest_mtime >= cutoff)
+                if not force and not recently_changed and not bloat_due:
+                    skipped_unchanged += 1
+                    continue
+                candidates.append({
+                    "mode": "branch",
+                    "target_key": target_key,
+                    "repo_key": repo_dir.name,
+                    "repo_root": repo_root,
+                    "repo_dir": str(repo_dir),
+                    "branch": branch_name,
+                    "branch_key": branch_dir.name,
+                    "branch_dir": str(branch_dir),
+                    "fingerprint": fp,
+                    "latest_mtime": latest_mtime,
+                    "total_blocks": total_blocks,
+                    "total_bytes": total_bytes,
+                    "trigger": "force" if force else ("changed" if recently_changed else "bloat"),
+                })
+
+    if ws_root.is_dir():
+        for ws_dir in sorted(p for p in ws_root.iterdir() if p.is_dir() and p.name != "_archived"):
+            wmanifest = _read_json(ws_dir / "manifest.json", {}) or {}
+            workspace_root = wmanifest.get("workspace_root")
+            if not isinstance(workspace_root, str) or not Path(workspace_root).is_dir():
+                continue
+            ws_name = wmanifest.get("workspace_name") or Path(workspace_root).name
+            fp, latest_mtime, total_blocks, total_bytes = _branch_semantic_fingerprint(ws_dir, ws_dir)
             if total_blocks < min_blocks:
                 continue
-            target_key = f"{repo_dir.name}::{branch_dir.name}"
+            target_key = f"workspace::{ws_dir.name}"
             prev = state.get(target_key) or {}
             prev_tidied_epoch = 0.0
             if isinstance(prev.get("tidied_at"), str):
@@ -354,13 +470,15 @@ def discover_changed_tidy_targets(
                 skipped_unchanged += 1
                 continue
             candidates.append({
+                "mode": "workspace",
                 "target_key": target_key,
-                "repo_key": repo_dir.name,
-                "repo_root": repo_root,
-                "repo_dir": str(repo_dir),
-                "branch": branch_name,
-                "branch_key": branch_dir.name,
-                "branch_dir": str(branch_dir),
+                "workspace_dir": str(ws_dir),
+                "repo_key": ws_dir.name,
+                "repo_root": workspace_root,
+                "repo_dir": str(ws_dir),
+                "branch": f"workspace:{ws_name}",
+                "branch_key": ws_dir.name,
+                "branch_dir": str(ws_dir),
                 "fingerprint": fp,
                 "latest_mtime": latest_mtime,
                 "total_blocks": total_blocks,
@@ -375,18 +493,24 @@ def discover_changed_tidy_targets(
 def _list_entries_for_target(target, storage_root):
     all_entries = []
     seen_ids = set()
-    for kind in TIDY_KINDS:
+    is_workspace = target.get("mode") == "workspace"
+    kinds = [k for k in TIDY_KINDS if not (is_workspace and k.startswith("shared-"))]
+    for kind in kinds:
+        cmd = [
+            sys.executable,
+            str(CAPTURE_SCRIPT),
+            "list-entries",
+            "--repo", target["repo_root"],
+            "--context-dir", str(storage_root),
+            "--kind", kind,
+            "--limit", "200",
+        ]
+        if is_workspace and target.get("workspace_dir"):
+            cmd.extend(["--workspace-dir", target["workspace_dir"]])
+        else:
+            cmd.extend(["--branch", target["branch"]])
         result = subprocess.run(
-            [
-                sys.executable,
-                str(CAPTURE_SCRIPT),
-                "list-entries",
-                "--repo", target["repo_root"],
-                "--branch", target["branch"],
-                "--context-dir", str(storage_root),
-                "--kind", kind,
-                "--limit", "200",
-            ],
+            cmd,
             cwd=target["repo_root"],
             capture_output=True,
             text=True,
@@ -420,12 +544,13 @@ def _backup_branch_files(target, stamp):
         src = Path(target["branch_dir"]) / fn
         if src.is_file():
             shutil.copy2(src, backup_dir / fn)
-    repo_backup = backup_dir / "repo"
-    repo_backup.mkdir(parents=True, exist_ok=True)
-    for fn in REPO_SEMANTIC_FILES:
-        src = Path(target["repo_dir"]) / "repo" / fn
-        if src.is_file():
-            shutil.copy2(src, repo_backup / fn)
+    if target.get("mode") != "workspace":
+        repo_backup = backup_dir / "repo"
+        repo_backup.mkdir(parents=True, exist_ok=True)
+        for fn in REPO_SEMANTIC_FILES:
+            src = Path(target["repo_dir"]) / "repo" / fn
+            if src.is_file():
+                shutil.copy2(src, repo_backup / fn)
     return backup_dir
 
 
@@ -450,12 +575,39 @@ _GROUP_RULES = {
 }
 
 
+_VALID_UNTIL_RE = re.compile(
+    r"\[\s*(?:valid[-_]until|until)\s*:\s*(\d{4}-\d{2}-\d{2})\s*\]",
+    re.IGNORECASE,
+)
+
+
+def _parse_valid_until(text):
+    if not isinstance(text, str) or not text:
+        return None
+    matches = _VALID_UNTIL_RE.findall(text)
+    if not matches:
+        return None
+    # Use the latest valid ISO date if multiple markers appear.
+    parsed = []
+    for raw in matches:
+        try:
+            dt.date.fromisoformat(raw)
+        except ValueError:
+            continue
+        parsed.append(raw)
+    return max(parsed) if parsed else None
+
+
 def _auto_tidy_batch_prompt(target, group_name, batch_entries, today_str, internal_marker):
     rules = _GROUP_RULES.get(group_name, _GROUP_RULES["decisions"])
-    compact_entries = [
-        {"id": item["id"], "kind": item["kind"], "text": item["text"]}
-        for item in batch_entries
-    ]
+    compact_entries = []
+    for item in batch_entries:
+        entry = {"id": item["id"], "kind": item["kind"], "text": item["text"]}
+        valid_until = _parse_valid_until(item.get("text"))
+        if valid_until:
+            entry["valid_until"] = valid_until
+            entry["expired"] = valid_until < today_str
+        compact_entries.append(entry)
     return f"""{internal_marker}
 你是 dev-memory 的每日自动整理器（auto-tidy）。今天日期是 {today_str}。
 不要调用任何工具，直接基于下方提供的本批记忆条目（分组={group_name}，共 {len(compact_entries)} 条）输出整理结果。
@@ -464,6 +616,7 @@ def _auto_tidy_batch_prompt(target, group_name, batch_entries, today_str, intern
 
 通用要求：
 - 所有 id 必须严格来自下方 ENTRIES_JSON，不得编造；同一 id 不能同时出现在 rewrites 和 deletes。
+- 有效期规则：若条目带 `valid_until` 且 `expired: true`（已过 `{today_str}`），优先放入 deletes（若该内容已沉淀为长期规则，则改写到 rewrites 并移除过期标签）；若 `expired: false`（尚未到期），不得仅因距今超过 30 天就删除。
 - 合并同主题条目时，优先保留最新或信息最完整的一条放入 rewrites（写清合并后的完整最新规则），其余被吸收的旧条目放入 deletes。
 - 只输出一个纯 JSON 对象，不要 markdown fence 或任何解释文字：
   1. 有整理动作：{{"rewrites":[{{"id":"...","content":"合并/精炼后的完整内容","reason":"简短原因"}}],"deletes":[{{"id":"...","reason":"简短原因"}}]}}
@@ -597,16 +750,20 @@ def _apply_auto_tidy(target, payload, storage_root):
             key=lambda item: _entry_sort_key(item.get("id")),
             reverse=True,
         )
+    cmd = [
+        sys.executable,
+        str(CAPTURE_SCRIPT),
+        "apply-summary-output",
+        "--repo", target["repo_root"],
+        "--context-dir", str(storage_root),
+    ]
+    if target.get("mode") == "workspace" and target.get("workspace_dir"):
+        cmd.extend(["--workspace-dir", target["workspace_dir"]])
+    else:
+        cmd.extend(["--branch", target["branch"]])
+    cmd.extend(["--json", json.dumps(normalized, ensure_ascii=False)])
     result = subprocess.run(
-        [
-            sys.executable,
-            str(CAPTURE_SCRIPT),
-            "apply-summary-output",
-            "--repo", target["repo_root"],
-            "--branch", target["branch"],
-            "--context-dir", str(storage_root),
-            "--json", json.dumps(normalized, ensure_ascii=False),
-        ],
+        cmd,
         cwd=target["repo_root"],
         capture_output=True,
         text=True,
@@ -822,6 +979,11 @@ def run_daily_housekeeping(
         )
     )
     placeholder_report = cleanup_placeholder_entries(root, dry_run=dry_run)
+    board_prune_report = prune_stale_boards(
+        root,
+        max_age_hours=float(config.get("board_prune_max_age_hours", 48)),
+        dry_run=dry_run,
+    )
     drift_reports = detect_repo_key_drift(root)
 
     limit = max_targets if max_targets is not None else int(config.get("daily_tidy_max_targets", 5))
@@ -905,6 +1067,7 @@ def run_daily_housekeeping(
         "model": preset.get("model") if preset else None,
         "prune": prune_report,
         "placeholder_cleanup": placeholder_report,
+        "board_prune": board_prune_report,
         "drift_count": len(drift_reports),
         "drifts": drift_reports,
         "tidy": {

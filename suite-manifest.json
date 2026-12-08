@@ -2,6 +2,7 @@
   "suite_name": "dev-memory-skill-suite",
   "skills": [
     "dev-memory-read",
+    "dev-memory-board",
     "dev-memory-maintain"
   ],
   "legacy_skills": [

@@ -99,6 +99,7 @@ function buildSessionStartContext(repoRoot) {
 function runHookAction(action, repoRoot, options = {}) {
   const scriptMap = {
     "session-start": packageScript("scripts", "hooks", "session_start.py"),
+    "prompt-sync": packageScript("scripts", "hooks", "prompt_sync.py"),
     "pre-compact": packageScript("scripts", "hooks", "pre_compact.py"),
     stop: packageScript("scripts", "hooks", "stop.py"),
     "session-end": packageScript("scripts", "hooks", "session_end.py"),
@@ -237,7 +238,7 @@ function hookListIdentity(item) {
   const nestedHooks = Array.isArray(item.hooks) ? item.hooks : [];
   for (const hook of nestedHooks) {
     const command = hook && typeof hook.command === "string" ? hook.command.trim() : "";
-    const match = command.match(/(?:^|\s)dev-memory-cli\s+hook\s+(session-start|pre-compact|stop|session-end)(?:\s|$)/);
+    const match = command.match(/(?:^|\s)dev-memory-cli\s+hook\s+(session-start|prompt-sync|pre-compact|stop|session-end)(?:\s|$)/);
     if (match) return `dev-memory-command:${match[1]}`;
   }
   return null;
@@ -344,79 +345,13 @@ function commandUi(_positional, options) {
   start({ host, port, openBrowserFlag, readOnly });
 }
 
-function listWorkspaceRepos(workspaceRoot) {
-  if (!fs.existsSync(workspaceRoot) || !fs.statSync(workspaceRoot).isDirectory()) {
-    return [];
-  }
-  return fs.readdirSync(workspaceRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(workspaceRoot, entry.name))
-    .filter((entryPath) => fs.existsSync(path.join(entryPath, ".git")))
-    .sort((a, b) => path.basename(a).localeCompare(path.basename(b)));
-}
-
-function readWorkspaceConfig(workspaceRoot) {
-  const configPath = path.join(workspaceRoot, WORKSPACE_CONFIG_NAME);
-  if (!fs.existsSync(configPath)) return {};
-  const data = loadJson(configPath);
-  return data && typeof data === "object" && !Array.isArray(data) ? data : {};
-}
-
-function commandWorkspace(rawArgs) {
-  const sub = rawArgs[0];
-  const { positional, options } = parseArgs(rawArgs.slice(1));
-  const workspaceRoot = path.resolve(options.workspace || options.repo || process.cwd());
-  const repos = listWorkspaceRepos(workspaceRoot);
-  const repoNames = repos.map((repoPath) => path.basename(repoPath));
-
-  if (!sub || sub === "--help" || sub === "-h") {
-    process.stdout.write(`Usage:
-  dev-memory-cli workspace show [--workspace PATH]
-  dev-memory-cli workspace primary <repo-basename> [--workspace PATH]
-`);
-    return;
-  }
-
-  if (sub === "show") {
-    const config = readWorkspaceConfig(workspaceRoot);
-    process.stdout.write(`${JSON.stringify({
-      workspace: workspaceRoot,
-      config_path: path.join(workspaceRoot, WORKSPACE_CONFIG_NAME),
-      primary_repo: config.primary_repo || null,
-      repos: repoNames,
-    }, null, 2)}\n`);
-    return;
-  }
-
-  if (sub === "primary") {
-    const primary = positional[0];
-    if (!primary || primary === true) {
-      fail("workspace primary requires a repo basename");
-    }
-    if (!repoNames.includes(primary)) {
-      fail(`repo '${primary}' not found under ${workspaceRoot}. Available: ${repoNames.join(", ") || "(none)"}`);
-    }
-    const configPath = path.join(workspaceRoot, WORKSPACE_CONFIG_NAME);
-    const config = readWorkspaceConfig(workspaceRoot);
-    config.primary_repo = primary;
-    config.updated_at = new Date().toISOString();
-    writeJson(configPath, config);
-    process.stdout.write(`${JSON.stringify({
-      workspace: workspaceRoot,
-      config_path: configPath,
-      primary_repo: primary,
-    }, null, 2)}\n`);
-    return;
-  }
-
-  fail(`unknown workspace command: ${sub}`);
-}
-
 // Subcommands that delegate straight to the Python lib/ scripts.
 // Their CLIs (subcommands, flags) are owned by argparse on the Python
 // side, so we deliberately bypass parseArgs and forward raw argv.
 const PY_SUBCOMMAND_SCRIPTS = {
   read: "dev_memory_read.py",
+  board: "dev_memory_board.py",
+  workspace: "dev_memory_workspace.py",
   context: "dev_memory_context.py",
   capture: "dev_memory_capture.py",
   setup: "dev_memory_setup.py",
@@ -435,11 +370,13 @@ function commandPySubcommand(name, rawArgs) {
 }
 
 const MAINTENANCE_MODES = new Set(["distill", "tidy", "archive"]);
+const MAINTENANCE_FOCUS_MODES = new Set(["common", "badcase", "goodcase", "habit", "pitfall"]);
 const MAINTENANCE_MARKER = "DEV_MEMORY_INTERNAL_MAINTENANCE_AGENT_V1";
 
 function maintenanceHelp() {
   process.stdout.write(`Usage:
   dev-memory-cli maintain distill [--repo PATH] [--branch NAME] [--scope branch|branch+repo]
+                                     [--focus common|badcase|goodcase|habit|pitfall] [--focus-note TEXT]
                                      [--executor auto|codex|coco] [--model MODEL]
   dev-memory-cli maintain tidy [--repo PATH] [--branch NAME] [--scope branch|branch+repo]
                                   [--executor auto|codex|coco] [--model MODEL]
@@ -473,6 +410,11 @@ function buildMaintenancePrompt(mode, options, repoRoot) {
   const cliPath = path.resolve(process.argv[1]);
   const branch = options.branch || "<current-git-branch>";
   const scope = new Set(["distill", "tidy"]).has(mode) ? (options.scope || "branch") : "branch";
+  const focus = mode === "distill" ? (options.focus || "common") : null;
+  const focusNote = mode === "distill" && options["focus-note"] ? String(options["focus-note"]).trim() : "";
+  const focusLines = focus
+    ? `\n提炼焦点：${focus}${focusNote ? `\n补充提炼要求：${focusNote}` : ""}`
+    : "";
   return `${MAINTENANCE_MARKER}
 
 你是 dev-memory 的专用维护 Agent。本会话只处理下面指定仓库的记忆维护，不承担普通开发任务。
@@ -480,7 +422,7 @@ function buildMaintenancePrompt(mode, options, repoRoot) {
 目标仓库：${repoRoot}
 目标分支：${branch}
 维护模式：${mode}
-维护范围：${scope}
+维护范围：${scope}${focusLines}
 本次必须使用的 CLI：node ${JSON.stringify(cliPath)}
 
 不要依赖全局 dev-memory capture/setup/tidy/graduate Skill；完整维护流程已经随本提示提供。
@@ -507,6 +449,9 @@ function commandMaintain(rawArgs) {
   }
   if (new Set(["distill", "tidy"]).has(mode) && options.scope && !new Set(["branch", "branch+repo"]).has(options.scope)) {
     fail(`unsupported ${mode} scope: ${options.scope}`);
+  }
+  if (mode === "distill" && options.focus && !MAINTENANCE_FOCUS_MODES.has(options.focus)) {
+    fail(`unsupported distill focus: ${options.focus}`);
   }
   const prompt = buildMaintenancePrompt(mode, options, repoRoot);
   if (options["print-prompt"] || options["dry-run"]) {
@@ -854,13 +799,14 @@ function commandBranch(rawArgs) {
 
 function printHelp() {
   process.stdout.write(`Usage:
-  dev-memory-cli hook <session-start|pre-compact|stop|session-end> [--repo PATH]
-  dev-memory-cli install-hooks <codex|claude|trae|trae-cn> [--repo PATH] [--global]
+  dev-memory-cli hook <session-start|prompt-sync|pre-compact|stop|session-end> [--repo PATH]
+  dev-memory-cli install-hooks <codex|claude|trae|trae-cn|antigravity> [--repo PATH] [--global]
   dev-memory-cli install-hooks --all [--repo PATH] [--global]
   dev-memory-cli ui [--port N] [--host HOST] [--no-open] [--read-only]
-  dev-memory-cli workspace <show|primary> [...]
+  dev-memory-cli workspace <init|show|primary|unlink> [...]
   dev-memory-cli init [--repo PATH] [--branch NAME]
   dev-memory-cli read <show|search> [...]
+  dev-memory-cli board <show|claim|post|resolve|prune|mark-digested> [...]   # real-time collaborative whiteboard
   dev-memory-cli maintain <distill|tidy|archive> [...]   # starts a dedicated interactive agent
   dev-memory-cli context <show|...> [...]
   # Low-level mutation/admin commands used by session-scan and maintenance agents:
@@ -914,10 +860,6 @@ function main() {
   }
   if (command === "ui") {
     commandUi(positional, options);
-    return;
-  }
-  if (command === "workspace") {
-    commandWorkspace(argv.slice(1));
     return;
   }
   fail(`unknown command: ${command}`);

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -16,8 +18,12 @@ from urllib.parse import urlparse
 
 
 DEFAULT_STORAGE_ROOT = Path.home() / ".dev-memory" / "repos"
+DEFAULT_WORKSPACE_STORAGE_ROOT = Path.home() / ".dev-memory" / "workspaces"
 DEFAULT_LEGACY_CONTEXT_DIR = ".dev-memory"
 DEV_MEMORY_ID_FILE = ".dev-memory-id"
+WORKSPACE_CONFIG_NAME = ".dev-memory-workspace.json"
+LEGACY_WORKSPACE_CONFIG_NAME = ".dev-assets-workspace.json"
+WORKSPACE_LINKS_FILENAME = "workspace-links.json"
 
 # Backward-compat: previous package name was `dev-assets`. We still recognize
 # the old storage root, marker file, in-repo dir, and git config keys for one
@@ -39,6 +45,7 @@ PLACEHOLDER_MARKERS = ("待补充", "待刷新", "_尚未同步_")
 MANAGED_FILES = (
     "manifest.json",
     "overview.md",
+    "board.md",
     "decisions.md",
     "progress.md",
     "risks.md",
@@ -350,6 +357,19 @@ def detect_no_git_mode(cwd=None):
     probe = run_git(["rev-parse", "--show-toplevel"], cwd=base, check=False)
     if probe.returncode == 0 and probe.stdout.strip():
         return False
+    # Explicit marker wins over directory-structure heuristics:
+    # 1. Explicit workspace mode -> not no-git.
+    # 2. Explicit no-git mode or existing .dev-memory-id -> locked to no-git even
+    #    if a child git repo is cloned underneath later.
+    cfg = read_workspace_config(base)
+    if cfg.get("mode") == "workspace":
+        return False
+    if cfg.get("mode") == "no-git":
+        return True
+    if (base / DEV_MEMORY_ID_FILE).exists() or (base / LEGACY_ID_FILE).exists():
+        return True
+    if (base / WORKSPACE_CONFIG_NAME).exists() or (base / LEGACY_WORKSPACE_CONFIG_NAME).exists():
+        return False
     if list_repos_in_workspace(base):
         return False
     return True
@@ -424,17 +444,23 @@ def _resolve_workspace_repo(repo):
         os.environ.get("DEV_MEMORY_PRIMARY_REPO", "").strip()
         or os.environ.get("DEV_ASSETS_PRIMARY_REPO", "").strip()
     )
+    if not primary:
+        cfg = read_workspace_config(repo)
+        configured = cfg.get("primary_repo") or cfg.get("primaryRepo")
+        if isinstance(configured, str) and configured.strip():
+            primary = configured.strip()
     repos_in_ws = list_repos_in_workspace(repo)
     names = [p.name for p in repos_in_ws]
     if not primary:
         raise RuntimeError(
-            f"workspace mode detected at '{repo}': pass --repo <basename> explicitly "
-            f"(one of: {names}) or set DEV_MEMORY_PRIMARY_REPO env."
+            f"workspace mode detected at '{repo}': run `dev-memory-cli workspace init` to enable "
+            f"first-class workspace memory, or pass --repo <basename> explicitly "
+            f"(one of: {names}) or set DEV_MEMORY_PRIMARY_REPO."
         )
     match = next((p for p in repos_in_ws if p.name == primary), None)
     if match is None:
         raise RuntimeError(
-            f"workspace mode: DEV_MEMORY_PRIMARY_REPO='{primary}' not found in '{repo}'. "
+            f"workspace mode: primary_repo='{primary}' not found in '{repo}'. "
             f"Available: {names}."
         )
     return str(match)
@@ -460,6 +486,14 @@ def detect_workspace_mode(cwd=None):
         return False
     probe = run_git(["rev-parse", "--show-toplevel"], cwd=base, check=False)
     if probe.returncode == 0 and probe.stdout.strip():
+        return False
+    # Explicit marker wins over directory-structure heuristics.
+    cfg = read_workspace_config(base)
+    if cfg.get("mode") == "workspace":
+        return True
+    if cfg.get("mode") == "no-git":
+        return False
+    if (base / DEV_MEMORY_ID_FILE).exists() or (base / LEGACY_ID_FILE).exists():
         return False
     return bool(list_repos_in_workspace(base))
 
@@ -489,6 +523,687 @@ def get_all_branch_paths(cwd=None, context_dir=None):
     return result
 
 
+# ---------------------------------------------------------------------------
+# Workspace first-class memory layer
+# ---------------------------------------------------------------------------
+
+def get_repos_storage_root(context_dir=None):
+    if context_dir:
+        return Path(context_dir).expanduser().resolve()
+    env_value = (
+        os.environ.get("DEV_MEMORY_ROOT", "").strip()
+        or os.environ.get("DEV_ASSETS_ROOT", "").strip()
+    )
+    if env_value:
+        return Path(env_value).expanduser().resolve()
+    env_home = os.environ.get("DEV_MEMORY_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser().resolve() / "repos"
+    default_root = DEFAULT_STORAGE_ROOT.expanduser().resolve()
+    if not default_root.exists():
+        legacy_root = LEGACY_STORAGE_ROOT.expanduser().resolve()
+        if legacy_root.exists():
+            return legacy_root
+    return default_root
+
+
+def get_workspace_storage_root(context_dir=None):
+    env_ws = os.environ.get("DEV_MEMORY_WORKSPACES_ROOT", "").strip()
+    if env_ws:
+        return Path(env_ws).expanduser().resolve()
+    if context_dir:
+        return Path(context_dir).expanduser().resolve().parent / "workspaces"
+    env_root = (
+        os.environ.get("DEV_MEMORY_ROOT", "").strip()
+        or os.environ.get("DEV_ASSETS_ROOT", "").strip()
+    )
+    if env_root:
+        return Path(env_root).expanduser().resolve().parent / "workspaces"
+    env_home = os.environ.get("DEV_MEMORY_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser().resolve() / "workspaces"
+    return DEFAULT_WORKSPACE_STORAGE_ROOT.expanduser().resolve()
+
+
+def get_workspace_links_path(context_dir=None):
+    env_links = os.environ.get("DEV_MEMORY_WORKSPACE_LINKS_PATH", "").strip()
+    if env_links:
+        return Path(env_links).expanduser().resolve()
+    return get_workspace_storage_root(context_dir).parent / WORKSPACE_LINKS_FILENAME
+
+
+def workspace_archive_root_dir(workspace_storage_root):
+    return Path(workspace_storage_root) / ARCHIVE_DIR_NAME
+
+
+def read_workspace_config(workspace_root):
+    base = Path(workspace_root).expanduser()
+    for name in (WORKSPACE_CONFIG_NAME, LEGACY_WORKSPACE_CONFIG_NAME):
+        cfg_path = base / name
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def write_workspace_config(workspace_root, payload):
+    cfg_path = Path(workspace_root).expanduser() / WORKSPACE_CONFIG_NAME
+    write_json(cfg_path, payload)
+    return cfg_path
+
+
+def detect_workspace_identity(workspace_root):
+    ws_root = Path(workspace_root).expanduser().resolve()
+    cfg = read_workspace_config(ws_root)
+    existing_key = cfg.get("workspace_key")
+    if isinstance(existing_key, str) and existing_key.strip():
+        ws_key = existing_key.strip()
+    else:
+        slug = sanitize_repo_name(ws_root.name)
+        digest = hashlib.sha1(ws_root.as_posix().encode("utf-8")).hexdigest()[:12]
+        ws_key = f"{slug}-{digest}"
+    return {
+        "workspace_root": str(ws_root),
+        "workspace_name": ws_root.name,
+        "workspace_key": ws_key,
+    }
+
+
+def repo_layer_paths(repo_dir):
+    repo_memory_dir = Path(repo_dir) / "repo"
+    return {
+        "repo_manifest": repo_memory_dir / "manifest.json",
+        "repo_overview": repo_memory_dir / "overview.md",
+        "repo_decisions": repo_memory_dir / "decisions.md",
+        "repo_glossary": repo_memory_dir / "glossary.md",
+        "repo_log": repo_memory_dir / "log.md",
+        "repo_artifacts": repo_memory_dir / "artifacts",
+    }
+
+
+def workspace_asset_paths(workspace_dir):
+    ws_dir = Path(workspace_dir)
+    return {
+        "manifest": ws_dir / "manifest.json",
+        "overview": ws_dir / "overview.md",
+        "board": ws_dir / "board.md",
+        "board_state": ws_dir / "board-state.json",
+        "decisions": ws_dir / "decisions.md",
+        "progress": ws_dir / "progress.md",
+        "risks": ws_dir / "risks.md",
+        "glossary": ws_dir / "glossary.md",
+        "unsorted": ws_dir / "unsorted.md",
+        "pending_promotion": ws_dir / "pending-promotion.md",
+        "log": ws_dir / "log.md",
+        "artifacts": ws_dir / "artifacts",
+        "history": ws_dir / "artifacts" / "history",
+    }
+
+
+@contextlib.contextmanager
+def _workspace_links_lock(links_path):
+    links_path = Path(links_path)
+    links_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = links_path.parent / ".workspace-links.lock"
+    stream = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        stream.close()
+
+
+def read_workspace_links(context_dir=None):
+    links_path = get_workspace_links_path(context_dir)
+    if not links_path.is_file():
+        return {"schema_version": 1, "updated_at": None, "links": {}}
+    try:
+        data = json.loads(links_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"schema_version": 1, "updated_at": None, "links": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("links"), dict):
+        return {"schema_version": 1, "updated_at": None, "links": {}}
+    return data
+
+
+def register_workspace_links(workspace_root, workspace_key, repos_info, context_dir=None):
+    links_path = get_workspace_links_path(context_dir)
+    ws_root_str = str(Path(workspace_root).expanduser().resolve())
+    now = now_iso()
+    with _workspace_links_lock(links_path):
+        data = read_workspace_links(context_dir)
+        links = dict(data.get("links") or {})
+        # Drop old mappings for this workspace so removed subrepos don't linger.
+        links = {
+            k: v for k, v in links.items()
+            if not (isinstance(v, dict) and v.get("workspace_key") == workspace_key)
+        }
+        registered_keys = []
+        for info in repos_info or []:
+            entry = {
+                "workspace_key": workspace_key,
+                "workspace_root": ws_root_str,
+                "repo_name": info["name"],
+                "logical_path": info["path"],
+                "realpath": info["realpath"],
+                "updated_at": now,
+            }
+            for key in dict.fromkeys([info["realpath"], info["path"]]):
+                if key:
+                    links[key] = entry
+                    registered_keys.append(key)
+        payload = {
+            "schema_version": 1,
+            "updated_at": now,
+            "links": links,
+        }
+        write_json(links_path, payload)
+        return {"links_path": str(links_path), "registered": registered_keys}
+
+
+def unregister_workspace_links(*, workspace_key=None, workspace_root=None, context_dir=None):
+    links_path = get_workspace_links_path(context_dir)
+    ws_root_str = str(Path(workspace_root).expanduser().resolve()) if workspace_root else None
+    if not links_path.is_file():
+        return {"links_path": str(links_path), "removed": 0}
+    with _workspace_links_lock(links_path):
+        data = read_workspace_links(context_dir)
+        links = dict(data.get("links") or {})
+        kept = {}
+        removed = 0
+        for key, val in links.items():
+            match = False
+            if isinstance(val, dict):
+                if workspace_key and val.get("workspace_key") == workspace_key:
+                    match = True
+                if ws_root_str and val.get("workspace_root") == ws_root_str:
+                    match = True
+            if match:
+                removed += 1
+            else:
+                kept[key] = val
+        if removed:
+            write_json(
+                links_path,
+                {
+                    "schema_version": 1,
+                    "updated_at": now_iso(),
+                    "links": kept,
+                },
+            )
+        return {"links_path": str(links_path), "removed": removed}
+
+
+def inspect_workspace_repos(workspace_root, context_dir=None):
+    repos = []
+    for entry in list_repos_in_workspace(workspace_root):
+        try:
+            real = entry.resolve()
+            identity = detect_repo_identity(real)
+            branch = git_stdout(["branch", "--show-current"], cwd=real, check=False) or None
+            storage_root = get_storage_root(real, context_dir)
+            repo_dir = storage_root / identity["repo_key"]
+            repos.append({
+                "name": entry.name,
+                "path": str(entry),
+                "realpath": str(real),
+                "repo_key": identity["repo_key"],
+                "branch": branch,
+                "repo_dir": str(repo_dir),
+                "repo_paths": repo_layer_paths(repo_dir),
+            })
+        except Exception:
+            continue
+    return repos
+
+
+def _is_active_workspace_root(candidate_dir, ws_storage_root):
+    if not candidate_dir.exists() or not candidate_dir.is_dir():
+        return None
+    cfg = read_workspace_config(candidate_dir)
+    if not cfg:
+        return None
+    mode = cfg.get("mode")
+    ws_key = cfg.get("workspace_key")
+    if mode == "workspace":
+        identity = detect_workspace_identity(candidate_dir)
+        return identity["workspace_key"]
+    if mode is not None:
+        return None
+    if isinstance(ws_key, str) and ws_key.strip():
+        ws_dir = ws_storage_root / ws_key.strip()
+        if (ws_dir / "manifest.json").is_file():
+            return ws_key.strip()
+    return None
+
+
+def _build_workspace_target(ws_root, ws_key, ws_storage_root, context_dir=None, current_repo_hint=None):
+    ws_root = Path(ws_root).expanduser().resolve()
+    ws_dir = Path(ws_storage_root) / ws_key
+    repos = inspect_workspace_repos(ws_root, context_dir=context_dir)
+    current_repo = None
+    if current_repo_hint is not None:
+        hint_name = current_repo_hint.get("name")
+        hint_real = current_repo_hint.get("realpath")
+        hint_path = current_repo_hint.get("path")
+        for item in repos:
+            if (
+                (hint_real and item["realpath"] == hint_real)
+                or (hint_path and item["path"] == hint_path)
+                or (hint_name and item["name"] == hint_name)
+            ):
+                current_repo = item
+                break
+    return {
+        "mode": "workspace",
+        "workspace_root": ws_root,
+        "workspace_name": ws_root.name,
+        "workspace_key": ws_key,
+        "workspace_storage_root": Path(ws_storage_root),
+        "workspace_dir": ws_dir,
+        "storage_root": get_repos_storage_root(context_dir),
+        "repos": repos,
+        "current_repo": current_repo,
+        "paths": workspace_asset_paths(ws_dir),
+        "initialized": ws_dir.exists() and (ws_dir / "manifest.json").is_file(),
+    }
+
+
+def resolve_workspace_target(cwd, context_dir=None):
+    """Resolve `cwd` to a first-class workspace memory target, or None.
+
+    Matches in priority order:
+    1. `cwd` itself is an active workspace root (`.dev-memory-workspace.json` has
+       `"mode": "workspace"` or existing `workspaces/<workspace_key>/manifest.json`).
+    2. An ancestor of the *logical* (non-symlink-resolved) `cwd` is an active
+       workspace root (covers symlinked subrepos under featspace).
+    3. `workspace-links.json` maps the current git repo root's `realpath` (or
+       logical path) to an active workspace whose `workspace_root` and
+       `workspaces/<workspace_key>` still exist on disk.
+    """
+    if not cwd:
+        return None
+    raw_str = os.path.abspath(os.path.expanduser(str(cwd)))
+    logical_path = Path(raw_str)
+    if not logical_path.exists():
+        return None
+    if logical_path.is_file():
+        logical_path = logical_path.parent
+
+    ws_storage_root = get_workspace_storage_root(context_dir)
+
+    # 1. Exact workspace root match
+    ws_key = _is_active_workspace_root(logical_path, ws_storage_root)
+    if ws_key:
+        return _build_workspace_target(logical_path, ws_key, ws_storage_root, context_dir=context_dir)
+
+    # If cwd itself is an explicit no-git Hub/memory root (.dev-memory-id without
+    # workspace config), never let an outer workspace swallow it.
+    if (
+        (logical_path / DEV_MEMORY_ID_FILE).exists()
+        or (logical_path / LEGACY_ID_FILE).exists()
+    ):
+        return None
+
+    # 2. Ancestor of logical path (preserves symlink structure; nearest boundary wins)
+    home_dir = Path.home()
+    for parent in logical_path.parents:
+        if parent == parent.parent or parent == home_dir:
+            break
+        anc_key = _is_active_workspace_root(parent, ws_storage_root)
+        if anc_key:
+            try:
+                rel = logical_path.relative_to(parent)
+                top_child = parent / rel.parts[0] if rel.parts else None
+            except ValueError:
+                top_child = None
+            hint = None
+            if top_child is not None and (top_child / ".git").exists():
+                hint = {
+                    "name": top_child.name,
+                    "path": str(top_child),
+                    "realpath": str(top_child.resolve()),
+                }
+            else:
+                # Non-subrepo path under a workspace: don't absorb an independent
+                # nested git repository that is not a direct child of the workspace.
+                probe_nested = run_git(["rev-parse", "--show-toplevel"], cwd=logical_path, check=False)
+                if probe_nested.returncode == 0 and probe_nested.stdout.strip():
+                    break
+            return _build_workspace_target(
+                parent,
+                anc_key,
+                ws_storage_root,
+                context_dir=context_dir,
+                current_repo_hint=hint,
+            )
+        # Never walk past an outer no-git Hub boundary (.dev-memory-id).
+        if (parent / DEV_MEMORY_ID_FILE).exists() or (parent / LEGACY_ID_FILE).exists():
+            break
+
+    # 3. Reverse index lookup for realpath worktrees
+    links = (read_workspace_links(context_dir).get("links") or {})
+    if not links:
+        return None
+
+    real_path = logical_path.resolve()
+    candidates = []
+    probe = run_git(["rev-parse", "--show-toplevel"], cwd=real_path, check=False)
+    if probe.returncode == 0 and probe.stdout.strip():
+        git_top = str(Path(probe.stdout.strip()).resolve())
+        candidates.append(git_top)
+    candidates.extend([str(real_path), str(logical_path)])
+
+    seen = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        entry = links.get(cand)
+        if not isinstance(entry, dict):
+            continue
+        entry_ws_root = Path(entry.get("workspace_root") or "")
+        entry_ws_key = (entry.get("workspace_key") or "").strip()
+        if not entry_ws_key or not entry_ws_root.is_dir():
+            continue
+        ws_dir = ws_storage_root / entry_ws_key
+        if not ws_dir.is_dir() or not (ws_dir / "manifest.json").is_file():
+            continue
+        cfg = read_workspace_config(entry_ws_root)
+        if cfg and "mode" in cfg and cfg.get("mode") != "workspace":
+            continue
+        hint = {
+            "name": entry.get("repo_name"),
+            "path": entry.get("logical_path"),
+            "realpath": entry.get("realpath") or cand,
+        }
+        return _build_workspace_target(
+            entry_ws_root,
+            entry_ws_key,
+            ws_storage_root,
+            context_dir=context_dir,
+            current_repo_hint=hint,
+        )
+
+    return None
+
+
+def resolve_workspace_dir_target(workspace_dir, context_dir=None):
+    """Build a workspace target directly from an explicit `workspaces/<ws_key>` path."""
+    ws_dir = Path(workspace_dir).expanduser().resolve()
+    manifest = read_json(ws_dir / "manifest.json")
+    ws_key = manifest.get("workspace_key") or ws_dir.name
+    ws_root_raw = manifest.get("workspace_root")
+    ws_root = Path(ws_root_raw).expanduser().resolve() if ws_root_raw else ws_dir
+    repos = inspect_workspace_repos(ws_root, context_dir=context_dir) if ws_root.is_dir() and ws_root != ws_dir else []
+    if not repos and isinstance(manifest.get("repos"), list):
+        repos_storage = get_repos_storage_root(context_dir)
+        for item in manifest["repos"]:
+            if not isinstance(item, dict) or not item.get("repo_key"):
+                continue
+            rdir = repos_storage / item["repo_key"]
+            repos.append({
+                "name": item.get("name") or item["repo_key"],
+                "path": item.get("path") or "",
+                "realpath": item.get("realpath") or "",
+                "repo_key": item["repo_key"],
+                "branch": item.get("branch"),
+                "repo_dir": str(rdir),
+                "repo_paths": repo_layer_paths(rdir),
+            })
+    return {
+        "mode": "workspace",
+        "workspace_root": ws_root,
+        "workspace_name": manifest.get("workspace_name") or ws_root.name,
+        "workspace_key": ws_key,
+        "workspace_storage_root": ws_dir.parent,
+        "workspace_dir": ws_dir,
+        "storage_root": get_repos_storage_root(context_dir),
+        "repos": repos,
+        "current_repo": None,
+        "paths": workspace_asset_paths(ws_dir),
+        "initialized": ws_dir.exists() and (ws_dir / "manifest.json").is_file(),
+    }
+
+
+def build_workspace_manifest(workspace_root, workspace_key, workspace_storage_root, repos_info):
+    ws_root = Path(workspace_root).expanduser().resolve()
+    return {
+        "schema_version": 4,
+        "mode": "workspace",
+        "scope": "workspace",
+        "storage_mode": "user-home-workspace",
+        "workspace_root": str(ws_root),
+        "workspace_name": ws_root.name,
+        "workspace_key": workspace_key,
+        "storage_root": str(workspace_storage_root),
+        "repos": [
+            {
+                "name": r["name"],
+                "path": r["path"],
+                "realpath": r["realpath"],
+                "repo_key": r["repo_key"],
+                "branch": r["branch"],
+            }
+            for r in (repos_info or [])
+        ],
+        "initialized_at": now_iso(),
+        "updated_at": now_iso(),
+        "setup_completed": False,
+        "setup_completed_at": None,
+    }
+
+
+def template_workspace_overview(workspace_name, repos_info=None):
+    repo_lines = (
+        render_bullets([f"{r['name']} ({r.get('branch') or 'detached'})" for r in repos_info])
+        if repos_info
+        else "- 待补充"
+    )
+    return render_title_doc(
+        "概览",
+        [
+            ("工作区", f"- {workspace_name}"),
+            ("关联仓库", repo_lines),
+            ("当前目标", "- 待补充"),
+            ("范围边界", "- 待补充"),
+            ("关键约束", "- 待补充"),
+        ],
+    )
+
+
+def initialize_workspace_assets(workspace_root, *, context_dir=None, write_config=True):
+    ws_root = Path(workspace_root).expanduser().resolve()
+    if not ws_root.exists() or not ws_root.is_dir():
+        raise RuntimeError(f"workspace directory does not exist: {ws_root}")
+    identity = detect_workspace_identity(ws_root)
+    ws_key = identity["workspace_key"]
+    ws_storage_root = get_workspace_storage_root(context_dir)
+    ws_dir = ws_storage_root / ws_key
+    repos_info = inspect_workspace_repos(ws_root, context_dir=context_dir)
+
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    paths = workspace_asset_paths(ws_dir)
+    paths["artifacts"].mkdir(exist_ok=True)
+    paths["history"].mkdir(parents=True, exist_ok=True)
+
+    defaults = build_workspace_manifest(ws_root, ws_key, ws_storage_root, repos_info)
+    manifest = ensure_manifest(paths["manifest"], defaults)
+    manifest["mode"] = "workspace"
+    manifest["scope"] = "workspace"
+    manifest["storage_mode"] = "user-home-workspace"
+    manifest["workspace_root"] = str(ws_root)
+    manifest["workspace_name"] = ws_root.name
+    manifest["workspace_key"] = ws_key
+    manifest["storage_root"] = str(ws_storage_root)
+    manifest["repos"] = defaults["repos"]
+    manifest["updated_at"] = now_iso()
+    write_json(paths["manifest"], manifest)
+
+    scope_label = f"workspace:{ws_root.name}"
+    ensure_file(paths["overview"], template_workspace_overview(ws_root.name, repos_info))
+    ensure_file(paths["decisions"], template_decisions(scope_label))
+    ensure_file(paths["progress"], template_progress(scope_label))
+    ensure_file(paths["risks"], template_risks(scope_label))
+    ensure_file(paths["glossary"], template_glossary(scope_label))
+    ensure_file(paths["unsorted"], template_unsorted())
+    ensure_file(paths["pending_promotion"], template_pending_promotion())
+    ensure_file(paths["log"], template_log(scope_label))
+
+    config_path = ws_root / WORKSPACE_CONFIG_NAME
+    if write_config:
+        cfg = read_workspace_config(ws_root)
+        cfg["mode"] = "workspace"
+        cfg["workspace_key"] = ws_key
+        cfg["updated_at"] = now_iso()
+        config_path = write_workspace_config(ws_root, cfg)
+
+    link_res = register_workspace_links(ws_root, ws_key, repos_info, context_dir=context_dir)
+    target = _build_workspace_target(ws_root, ws_key, ws_storage_root, context_dir=context_dir)
+    target["config_path"] = str(config_path)
+    target["links_result"] = link_res
+    return target
+
+
+def ensure_workspace_paths_exist(workspace_root, context_dir=None):
+    return initialize_workspace_assets(workspace_root, context_dir=context_dir, write_config=False)
+
+
+def ensure_repo_shared_layer(repo_root, context_dir=None):
+    real_root = Path(repo_root).expanduser().resolve()
+    storage_root = get_storage_root(real_root, context_dir)
+    identity = detect_repo_identity(real_root)
+    repo_key = identity["repo_key"]
+    repo_dir = storage_root / repo_key
+    repo_memory_dir = repo_dir / "repo"
+    repo_memory_dir.mkdir(parents=True, exist_ok=True)
+    migrate_v1_to_v2_repo(repo_memory_dir, real_root.name)
+    rpaths = repo_layer_paths(repo_dir)
+    rpaths["repo_artifacts"].mkdir(exist_ok=True)
+    ensure_manifest(
+        rpaths["repo_manifest"],
+        build_repo_manifest(real_root, storage_root, repo_key, identity, no_git=False),
+    )
+    ensure_file(rpaths["repo_overview"], template_repo_overview(real_root.name))
+    ensure_file(rpaths["repo_decisions"], template_repo_decisions(real_root.name))
+    ensure_file(rpaths["repo_glossary"], template_repo_glossary(real_root.name))
+    ensure_file(rpaths["repo_log"], template_repo_log(real_root.name))
+    return repo_key, repo_dir, rpaths
+
+
+def resolve_memory_target(repo=".", context_dir=None, branch=None, *, workspace_dir=None, create=False):
+    """Unified resolver for both workspace first-class mode and repo+branch / no-git mode.
+
+    Returns a normalized dict:
+    - mode: "workspace" | "branch" | "no-git"
+    - repo_root: Path (workspace_root in workspace mode)
+    - repo_key: str (workspace_key in workspace mode)
+    - branch_name: str | None ("workspace:<name>" in workspace mode? No: None or label — see `scope_label`)
+    - branch_key: str | None
+    - storage_root: Path
+    - repo_dir: Path (workspace_dir in workspace mode)
+    - branch_dir: Path (workspace_dir in workspace mode)
+    - paths: dict[str, Path]
+    - workspace: full workspace target dict (when mode == "workspace") else None
+    """
+    if workspace_dir:
+        ws = resolve_workspace_dir_target(workspace_dir, context_dir=context_dir)
+        if create and not ws["initialized"] and ws["workspace_root"].is_dir():
+            ws = initialize_workspace_assets(ws["workspace_root"], context_dir=context_dir, write_config=False)
+        return {
+            "mode": "workspace",
+            "repo_root": ws["workspace_root"],
+            "repo_key": ws["workspace_key"],
+            "branch_name": f"workspace:{ws['workspace_name']}",
+            "branch_key": ws["workspace_key"],
+            "storage_root": ws["storage_root"],
+            "workspace_storage_root": ws["workspace_storage_root"],
+            "repo_dir": ws["workspace_dir"],
+            "branch_dir": ws["workspace_dir"],
+            "paths": ws["paths"],
+            "workspace": ws,
+        }
+
+    if branch is None:
+        ws = resolve_workspace_target(repo, context_dir=context_dir)
+        if ws is not None:
+            if create and not ws["initialized"]:
+                ws = initialize_workspace_assets(ws["workspace_root"], context_dir=context_dir, write_config=False)
+                # Preserve current_repo hint if resolved from a subrepo.
+                ws_refreshed = resolve_workspace_target(repo, context_dir=context_dir)
+                if ws_refreshed is not None:
+                    ws = ws_refreshed
+            return {
+                "mode": "workspace",
+                "repo_root": ws["workspace_root"],
+                "repo_key": ws["workspace_key"],
+                "branch_name": f"workspace:{ws['workspace_name']}",
+                "branch_key": ws["workspace_key"],
+                "storage_root": ws["storage_root"],
+                "workspace_storage_root": ws["workspace_storage_root"],
+                "repo_dir": ws["workspace_dir"],
+                "branch_dir": ws["workspace_dir"],
+                "paths": ws["paths"],
+                "workspace": ws,
+            }
+
+    if create:
+        repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = (
+            ensure_branch_paths_exist(repo, context_dir, branch)
+        )
+    else:
+        repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir = (
+            get_branch_paths(repo, context_dir, branch)
+        )
+        paths = asset_paths(repo_dir, branch_dir)
+    mode = "no-git" if branch_name is None else "branch"
+    return {
+        "mode": mode,
+        "repo_root": repo_root,
+        "repo_key": repo_key,
+        "branch_name": branch_name,
+        "branch_key": branch_key,
+        "storage_root": storage_root,
+        "workspace_storage_root": get_workspace_storage_root(context_dir),
+        "repo_dir": repo_dir,
+        "branch_dir": branch_dir,
+        "paths": paths,
+        "workspace": None,
+    }
+
+
+def build_workspace_archive_summary(ws_manifest, harvest_notes=None):
+    parts = ["# 工作区归档快照", ""]
+    if harvest_notes:
+        parts.extend(["## Harvest 备注", "", harvest_notes.strip(), ""])
+    parts.extend([
+        "## 归档时元数据",
+        "",
+        f"- 归档时间: {now_iso()}",
+        f"- 工作区: {ws_manifest.get('workspace_name') or ws_manifest.get('workspace_key', '<unknown>')}",
+        f"- 工作区路径: {ws_manifest.get('workspace_root') or '<unknown>'}",
+        f"- workspace_key: {ws_manifest.get('workspace_key') or '<unknown>'}",
+        "",
+    ])
+    repos = ws_manifest.get("repos") or []
+    if repos:
+        parts.append("## 关联子仓库")
+        parts.append("")
+        for r in repos:
+            parts.append(f"- `{r.get('name', '?')}` (`{r.get('repo_key', '?')}`) @ `{r.get('branch') or 'detached'}`")
+        parts.append("")
+    return "\n".join(parts).rstrip() + "\n"
+
+
 def asset_paths(repo_dir, branch_dir):
     """Return a flat map of path keys for both repo and branch layers.
 
@@ -513,6 +1228,8 @@ def asset_paths(repo_dir, branch_dir):
         paths.update({
             "manifest": paths["repo_manifest"],
             "overview": paths["repo_overview"],
+            "board": repo_memory_dir / "board.md",
+            "board_state": repo_memory_dir / "board-state.json",
             "decisions": paths["repo_decisions"],
             "progress": repo_memory_dir / "progress.md",
             "risks": repo_memory_dir / "risks.md",
@@ -527,6 +1244,8 @@ def asset_paths(repo_dir, branch_dir):
     paths.update({
         "manifest": branch_dir / "manifest.json",
         "overview": branch_dir / "overview.md",
+        "board": branch_dir / "board.md",
+        "board_state": branch_dir / "board-state.json",
         "decisions": branch_dir / "decisions.md",
         "progress": branch_dir / "progress.md",
         "risks": branch_dir / "risks.md",

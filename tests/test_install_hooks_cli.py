@@ -41,10 +41,10 @@ def test_install_trae_variants_use_distinct_repo_directories(tmp_path):
     for report in (trae_report, trae_cn_report):
         target = expected[report["agent"]]
         assert Path(report["target"]) == target
-        assert report["events"] == ["SessionStart", "Stop"]
+        assert report["events"] == ["SessionStart", "UserPromptSubmit", "Stop"]
         config = json.loads(target.read_text(encoding="utf-8"))
         assert config["version"] == 1
-        assert set(config["hooks"]) == {"SessionStart", "Stop"}
+        assert set(config["hooks"]) == {"SessionStart", "UserPromptSubmit", "Stop"}
 
 
 def test_install_trae_variants_use_distinct_global_directories(tmp_path):

@@ -32,12 +32,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from dev_memory_board import read_board_state, render_board_markdown
 from dev_memory_common import (
     AUTO_END,
     AUTO_START,
     append_log_event,
     ensure_branch_paths_exist,
     join_sections,
+    resolve_memory_target,
     split_sections,
     template_decisions,
     template_glossary,
@@ -854,10 +856,19 @@ def _compute_auto_hints(files, paths, *, stale_threshold_days):
 
 
 def command_prepare(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    target = resolve_memory_target(
+        args.repo,
+        args.context_dir,
+        args.branch,
+        workspace_dir=getattr(args, "workspace_dir", None),
+        create=True,
     )
-    include_repo = args.scope == "branch+repo"
+    repo_root = target["repo_root"]
+    branch_name = target["branch_name"]
+    repo_key = target["repo_key"]
+    branch_dir = target["branch_dir"]
+    paths = target["paths"]
+    include_repo = (args.scope == "branch+repo") and (target["mode"] != "workspace")
     files = _scan_scope(paths, include_repo)
 
     user_hints = {}
@@ -903,6 +914,32 @@ def command_prepare(args):
     blocks_by_fs, flat_blocks = _collect_blocks(files)
     annotated_md_path = review_dir / f"entries_{scope_meta['generated_at']}.annotated.md"
     _render_annotated_md(files, blocks_by_fs, scope_meta, annotated_md_path)
+
+    # Surface live whiteboard context for review alongside cold-layer entries.
+    board_summary = None
+    board_state_path = paths.get("board_state")
+    if board_state_path is not None and board_state_path.is_file():
+        bstate = read_board_state(board_state_path)
+        items = bstate.get("items", [])
+        claims = bstate.get("claims", [])
+        if bstate.get("revision", 0) > 0 or items or claims:
+            board_md = render_board_markdown(bstate, branch_name=branch_name, include_resolved=True)
+            with annotated_md_path.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    "\n\n---\n\n# Live Whiteboard Reference (board.md — read-only context)\n\n"
+                    "以下为当前分支实时白板内容。整理时可将已稳定结论提炼写入长期记忆，完成后运行 `dev-memory-cli board prune` 清理已解决/已沉淀项。\n\n"
+                    + board_md
+                )
+            board_summary = {
+                "board_path": str(paths["board"]),
+                "board_state_path": str(board_state_path),
+                "revision": bstate.get("revision", 0),
+                "last_digested_rev": bstate.get("last_digested_rev", 0),
+                "active_claims": sum(1 for c in claims if c.get("status") == "active"),
+                "active_items": sum(1 for it in items if it.get("status") == "active"),
+                "resolved_items": sum(1 for it in items if it.get("status") == "resolved"),
+                "promoted_items": sum(1 for it in items if it.get("status") == "promoted"),
+            }
 
     entry_index = []
     for entry_id, f, s, e in _flatten_entries(files):
@@ -951,6 +988,7 @@ def command_prepare(args):
         "sections": section_index,
         "block_count": len(flat_blocks),
         "blocks": flat_blocks,
+        "board_summary": board_summary,
         "proposal_count": len(proposals),
         "next_steps": [
             "1) Read annotated_md (single Read) to recover entry id + block boundaries + orphan paragraph markers — don't re-read the raw .md files for structure.",
@@ -1248,13 +1286,22 @@ def _reset_file(path, file_key, branch_name, repo_name):
 
 
 def command_apply(args):
-    repo_root, branch_name, branch_key, storage_root, repo_key, repo_dir, branch_dir, paths = ensure_branch_paths_exist(
-        args.repo, args.context_dir, args.branch
+    target = resolve_memory_target(
+        args.repo,
+        args.context_dir,
+        args.branch,
+        workspace_dir=getattr(args, "workspace_dir", None),
+        create=True,
     )
+    repo_root = target["repo_root"]
+    branch_name = target["branch_name"]
+    repo_key = target["repo_key"]
+    branch_dir = target["branch_dir"]
+    paths = target["paths"]
 
     plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
     actions = plan.get("actions") or []
-    include_repo = (plan.get("scope") or {}).get("include_repo", False)
+    include_repo = bool((plan.get("scope") or {}).get("include_repo", False)) and (target["mode"] != "workspace")
 
     # Bucket the actions:
     #   reset_files  : file_keys to fully reset (highest precedence)
@@ -1569,6 +1616,7 @@ def _add_common_args(p):
     p.add_argument("--repo", default=".", help="Path inside the target Git repository")
     p.add_argument("--context-dir", help="User-home storage root. Defaults to ~/.dev-memory/repos")
     p.add_argument("--branch", help="Branch name. Defaults to the current checked-out branch")
+    p.add_argument("--workspace-dir", help="Explicit workspace memory directory override")
 
 
 def main():

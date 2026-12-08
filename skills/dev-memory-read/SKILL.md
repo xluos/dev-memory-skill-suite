@@ -24,10 +24,9 @@ description: 读取 dev-memory 的入口。用户要求查看/重读记忆，或
 
 先跑 `dev-memory-cli read`，让 CLI 负责：
 
-- 按当前 repo remote/path 算 repo_key
-- 按当前 Git branch 算 branch_key（例如 `feature/x` → `feature__x`）
-- 只在当前 repo 的 memory 目录下查
-- 输出可直接 Read 的绝对路径
+- 若当前目录位于已初始化的工作区（或已登记进该工作区的子仓库 symlink / worktree），自动定位到工作区需求记忆目录 `workspaces/<workspace_key>/` 及所有挂载子仓的 `repo/` 共享层
+- 普通单仓库按当前 repo remote/path 算 repo_key，按当前 Git branch 算 branch_key（例如 `feature/x` → `feature__x`）
+- 只在当前目标记忆目录下查，输出可直接 Read 的绝对路径
 
 ## Workflow
 
@@ -102,17 +101,19 @@ npx dev-memory-cli read search --scope archived --query "..."
 
 推荐读取优先级：
 
-1. `progress.md`
-2. `risks.md`
-3. `decisions.md`
-4. `glossary.md`
-5. `overview.md`
-6. repo 共享层 `decisions.md` / `glossary.md` / `overview.md`
+1. `board.md`（多会话实时协同白板，看当前谁在改什么、最新临时口径与阻塞）
+2. `progress.md`
+3. `risks.md`
+4. `decisions.md`
+5. `glossary.md`
+6. `overview.md`
+7. repo 共享层 `decisions.md` / `glossary.md` / `overview.md`
 
 ## 和其他 skill 的边界
 
 - 主动定位和读取：使用当前 `dev-memory-read` skill。
-- 会话语义写入：由定期 `session-scan` 后台处理，不要求普通开发 Agent 在会话中即时写盘。
+- 实时写入/更新多会话协同白板：使用 `dev-memory-board` skill（底层调 `dev-memory-cli board`）。
+- 会话语义写入：由定期 `session-scan` 后台处理（会连同白板新增内容一起消化沉淀），不要求普通开发 Agent 在会话中直接改写长期记忆文件。
 - 初始化记忆：显式运行 `dev-memory-cli init`。
 - 从资料或代码事实主动沉淀记忆、整理未分类内容、清理旧条目或归档分支：用户显式调用 `dev-memory-maintain` 并选择对应类型；也可以运行 `dev-memory-cli maintain distill|tidy|archive` 启动独立维护 Agent。
 - `capture` / `setup` / `tidy` / `graduate` 子命令是后台总结和维护 Agent 使用的低层 CLI，不是常驻 skill。

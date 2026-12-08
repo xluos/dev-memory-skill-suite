@@ -7,6 +7,13 @@
         "timeout": 20
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "type": "command",
+        "command": "dev-memory-cli hook prompt-sync --client antigravity",
+        "timeout": 10
+      }
+    ],
     "Stop": [
       {
         "type": "command",
